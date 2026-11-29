@@ -3,11 +3,16 @@
 from dataclasses import dataclass
 import hashlib
 import struct
+import subprocess
+import tempfile
+from pathlib import Path
+import zlib
 
 from capstone import Cs, CS_ARCH_ARM, CS_GRP_JUMP, CS_MODE_THUMB
 from capstone.arm import ARM_OP_MEM, ARM_REG_PC, ARM_INS_BL, ARM_INS_BLX
 
-from .assembly import assemble, constant
+from .assembly import assemble, constant, invoke
+from .features import af_on_af_c_z7, focal_length_menu_z7, grid_native_z7, iso_double_click_z7, menu_joystick_z7
 from .features.grid_z7 import tail
 from .plan import Plan
 
@@ -16,6 +21,8 @@ HEADER = 64
 SLOTS = 64
 CODE_OFFSET = HEADER + 4 * SLOTS
 ABI = 3
+SETTINGS_NAME = "Z7MENU.DAT"
+SETTINGS_MAGIC = 0x3143375A
 MAX_FILE = HEADER + 32768 + 256
 
 
@@ -71,7 +78,49 @@ def relocate(image, site, data, *, literals=None, instructions=None):
     return " ".join([*body, tail(resume), *veneers])
 
 
+def default_settings_file():
+    slot = struct.pack("<3I", SETTINGS_MAGIC, 1, 255)
+    return slot + struct.pack("<I", zlib.crc32(slot)) + bytes(16)
+
+
+def compile_settings(plan, clang, lld):
+    """Link the card's native file calls and keep their entry addresses in its own payload."""
+    start = plan.address
+    with tempfile.TemporaryDirectory(prefix="z7-config-") as temp:
+        work = Path(temp)
+        obj = work / "settings.o"
+        image = work / "settings.bin"
+        layout = work / "settings.ld"
+        layout.write_text(f"""ENTRY(config_load)
+SECTIONS {{
+ . = {start:#x};
+ .entries : {{ LONG(config_load & ~1); LONG(config_save & ~1); }}
+ .text : {{ *(.text.config_load) *(.text.config_save) *(.text*) }}
+ .rodata : {{ *(.rodata*) }}
+ /DISCARD/ : {{ *(.ARM.exidx*) *(.ARM.extab*) *(.comment*) *(.ARM.attributes*) }}
+}}
+""", encoding="ascii")
+        subprocess.run([clang, "--target=arm-none-eabi", "-mcpu=cortex-a15", "-mthumb",
+                        "-mfloat-abi=soft", "-Os", "-ffreestanding", "-fno-builtin",
+                        "-Wall", "-Wextra", "-Werror", "-c", Path(__file__).with_name("card_settings.c"),
+                        "-o", obj], check=True)
+        subprocess.run([lld, "-T", layout, "--oformat=binary", obj, "-o", image], check=True)
+        blob = image.read_bytes()
+    load, save = struct.unpack_from("<II", blob)
+    plan.alloc(blob)
+    plan.put(plan.card_save, assemble(tail(save), plan.card_save, 8))
+    return load
+
+
 class CardPlan(Plan):
+    def __init__(self, source, platform):
+        super().__init__(source, platform)
+        settings = self.alloc(bytes(9 * 4))
+        native = (grid_native_z7.RAW, focal_length_menu_z7.PREFERENCE, iso_double_click_z7.PREFERENCE,
+                  af_on_af_c_z7.PREFERENCE, menu_joystick_z7.PREFERENCE)
+        self.card_preferences = {address: settings + index * 4 for index, address in enumerate(native)}
+        self.card_save = self.alloc(bytes(8))
+
     @property
     def address(self):
         return MODULE + CODE_OFFSET + len(self.tail)
@@ -136,7 +185,7 @@ def layout(plan):
     return sorted(hooks, key=lambda hook: hook.site), ram, state_size
 
 
-def initializer(plan, ram, state_size):
+def initializer(plan, ram, state_size, load_settings):
     """Preflight all native data before writing any pointer or mask."""
     checks, writes = [], []
     for address, (before, after) in sorted(ram.items()):
@@ -151,12 +200,19 @@ def initializer(plan, ram, state_size):
     clear = f"{constant('r1', 0xA29F8FCC)} movs r0,#0; " + " ".join(
         f"str r0,[r1,#{offset}];" for offset in range(0, state_size, 4))
     return plan.alloc(assemble(" ".join([
-        *checks, clear, *writes, "movs r0,#1; bx lr; reject: movs r0,#0; bx lr;"
+        *checks, clear, *writes, "push {r4,lr};", invoke(load_settings),
+        "movs r0,#1; pop {r4,pc}; reject: movs r0,#0; bx lr;"
     ]), plan.address, 2048))
 
 
-def package(plan, hooks, ram, state_size):
-    init = initializer(plan, ram, state_size)
+def package(plan, hooks, ram, state_size, clang, lld):
+    load_settings = compile_settings(plan, clang, lld)
+    init = initializer(plan, ram, state_size, load_settings)
+    grid = hex(plan.card_preferences[grid_native_z7.RAW])
+    plan.features["card_settings"] = dict(file=SETTINGS_NAME, size=32, load=hex(load_settings),
+                                          save=hex(plan.card_save), grid=grid)
+    plan.features["grid"].update(choice_persistence=SETTINGS_NAME, state=grid, state_bytes=4)
+    plan.features["grid_native"].update(raw_scalar=grid, stock_scalar=hex(grid_native_z7.RAW))
     if not 0 < len(hooks) <= SLOTS:
         raise ValueError("Unexpected number of card dispatch slots")
     offsets = [hook.target - MODULE for hook in hooks]

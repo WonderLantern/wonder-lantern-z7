@@ -10,6 +10,7 @@ consumers; this is a selected-consumer result, not exhaustive compatibility.
 """
 import struct
 
+from .. import preferences
 from ..assembly import assemble, constant, invoke, jump
 
 RAW, GETTER = 0xA24F182C, 0x10070234
@@ -86,11 +87,13 @@ def configure_layouts(plan, code, thirds_table, reader, original, choices):
     else:
         value_gate = ''.join(f'cmp r0,#{value}; beq enabled; ' for value in normalized_values)
         value_gate += 'b unchanged; enabled: '
+    raw = preferences.address(plan, RAW)
+    projected_value = (f"{c('r0', raw)} ldr r0,[r0]; cbz r0,projected; movs r0,#1; projected: "
+                       if raw != RAW else f"ldr r0,[r5]; {value_gate} movs r0,#1; ")
     plan.put(reader, assemble(f'''
         push {{r4-r8,lr}}; mov r4,r0; mov r5,r1; {call(original)}
         mrs r7,apsr; mov r6,r0; {c('r0', 0x102D)} cmp r4,r0; bne unchanged;
-        cmp r6,#1; bne unchanged; ldr r0,[r5]; {value_gate}
-        movs r0,#1; str r0,[r5];
+        cmp r6,#1; bne unchanged; {projected_value} str r0,[r5];
         unchanged: mov r0,r6; msr APSR_nzcvq,r7; pop {{r4-r8,pc}};
     ''', reader, 160))
     tables = {1: 0x1064FD90, 2: thirds_table}
@@ -107,19 +110,29 @@ def configure_layouts(plan, code, thirds_table, reader, original, choices):
                            f'{c("r0", table)} b chosen; next{value}: '
                            for value, table in tables.items() if value != 1)
     code['geometry'] = f'''
-        push {{r1,r2}}; {c('r0', 0x1064FD90)} {c('r1', RAW)} ldr r2,[r1];
+        push {{r1,r2}}; {c('r0', 0x1064FD90)} {c('r1', raw)} ldr r2,[r1];
         {select_table}
         chosen: pop {{r1,r2}}; add.w r7,r0,r6,lsl #5;
         ldrh r0,[r7,#10]; mov r9,r0; adds r0,r0,#1;
         {tail(0x10376E9C)}
     '''
-    selection = f"select: {c('r0', RAW)} ldr r0,[r0]; {c('r1', 0x1902)} "
+    selection = f"select: {c('r0', raw)} ldr r0,[r0]; {c('r1', 0x1902)} "
     for name, _, control, value, _ in choices[:-1]:
         selection += f'cmp r0,#{value}; bne next_{name}; {c("r1", control)} b mark; next_{name}: '
         if name not in ('fourths', 'thirds'):
             code[name] = f'movs r1,#{value}; {c("r0", 0x102D)} {tail(0x104065B0)}'
     start, end = code['enter'].index('select:'), code['enter'].index('mark:')
     code['enter'] = code['enter'][:start] + selection + code['enter'][end:]
+    if raw != RAW:
+        for name, _, _, value, _ in choices:
+            code[name] = f"""
+                push {{r4,lr}}; {c('r0', raw)} movs r4,#{value}; str r4,[r0];
+                {call(preferences.save_target(plan))}
+                movs r0,#1; cbnz r4,show;
+                {call(0x1037723A)} b done;
+                show: {call(0x10377236)}
+                done: movs r0,#0; pop {{r4,pc}};
+            """
     if 3 not in tables:
         plan.features['grid_native'].update(
             stored_values={label: value for _, label, _, value, _ in choices},

@@ -1,6 +1,6 @@
 # Wonder Lantern Z7
 
-Experimental V1.6 card extensions for the Nikon Z7 running C 3.80. The module provides 3×3 and 2×2 grids, a combined histogram and horizon, a Type A horizon, battery percentage, focal length, f8 double-press ISO, f9 temporary AF-C, and f10 joystick navigation in MENU and photo playback. Playback remaps the four directions and retains the original center-button action.
+Experimental V1.6 card extensions for the Nikon Z7 running C 3.80. The module provides 3×3 and 2×2 grids, a combined histogram and horizon, a Type A horizon, battery percentage, focal length, f8 double-press ISO, f9 temporary AF-C, and f10 joystick navigation in MENU and photo playback. With f10 on, the four directions act as the multi selector and a center press acts as OK.
 
 Supply your own unmodified `Z_7_0380.bin`. The build produces the resident loader `EG161080.BIN` and the signed card module `Z7APP.BIN`. Installation and physical-card playback remain unverified for this build. [Implementation and validation](docs/SIDELOADING.md) · [Risk notice](RISK_NOTICE.md)
 
@@ -21,7 +21,9 @@ Firmware-only builds are the default. To build the emulator as well, clone [Fenc
 
 ## Card and activation
 
-On each cold boot, open Custom Settings → Shooting/display → d9 Framing grid display to activate the extension. The loader reads `Z7APP.BIN` from the card root and keeps a valid module in RAM for that session. Cold boot again after replacing or removing the module. If the file is unavailable or invalid, the loader dispatches to stock functionality.
+Copy `Z7APP.BIN` and the initial `Z7MENU.DAT` to the card root. After a cold boot, the original shooting display's first battery-icon draw triggers loading. Further draws can retry up to eight attempts in total, at least 500 ms apart. Opening d9 also attempts loading. An authenticated module remains in RAM for the session. Cold boot after swapping the card or module. If the module is unavailable or invalid, the loader dispatches to stock functionality.
+
+The card's `Z7MENU.DAT` stores the d9 grid, d12 focal-length display, and f8–f10 options. Choices confirmed in the menu are saved to the card and restored at the next load. A new settings file starts with the camera's current grid, the shortcuts off, and focal length shown on all shooting views. Keep the existing settings file when updating an existing card. Missing or invalid settings use defaults and can be adjusted for the current session.
 
 The same file is used on supported XQD and CFexpress Type B cards through the camera's file API. Media-specific mount, wake and cold-boot behavior require physical verification. [Nikon C 3.80 download and media requirements](https://downloadcenter.nikonimglib.com/en/download/fw/558.html)
 

@@ -2,6 +2,7 @@
 
 import struct
 
+from .. import preferences
 from ..assembly import constant, invoke
 from .grid_z7 import tail
 
@@ -37,7 +38,7 @@ def install_page(plan):
 
     enter = _assemble(plan, f"""
         push {{r4-r6,lr}}; mov r5,r0;
-        {constant('r0', PREFERENCE)} ldrb r0,[r0];
+        {constant('r0', preferences.address(plan, PREFERENCE))} ldrb r0,[r0];
         movw r4,#{CONTROLS[0]};
         cmp r0,#{DETAILED}; bne check_off; movw r4,#{CONTROLS[1]}; b selected;
         check_off: cmp r0,#{OFF}; bne selected; movw r4,#{CONTROLS[2]};
@@ -55,9 +56,9 @@ def install_page(plan):
         row[6] = CONTROLS[index]
         controls.append(_words(*row))
         handler = _assemble(plan, f"""
-            {constant('r2', PREFERENCE)} movs r1,#{marker};
+            {constant('r2', preferences.address(plan, PREFERENCE))} movs r1,#{marker};
             ldrb r3,[r2]; cmp r1,r3; beq unchanged;
-            strb r1,[r2]; dmb ish; {tail(0x10117860)}
+            strb r1,[r2]; dmb ish; {tail(preferences.save_target(plan))}
             unchanged: bx lr;
         """)
         actions[mode] = hex(handler)
@@ -78,5 +79,5 @@ def install_page(plan):
     template = plan.alloc(_words(*obj))
     return dict(page=PAGE, parent_page=0x127, row=ROW, control=CONTROL,
                 page_pointer=hex(PAGE_POINTER), open=hex(enter), actions=actions,
-                control_ids=list(CONTROLS), preference=hex(PREFERENCE), journal_record=55,
+                control_ids=list(CONTROLS), preference=hex(preferences.address(plan, PREFERENCE)), journal_record=None if hasattr(plan, "card_save") else 55,
                 markers=dict(always=ALWAYS, detailed=DETAILED, off=OFF), default="always"), template

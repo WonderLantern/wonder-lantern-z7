@@ -1,5 +1,6 @@
 """Let the Z7 sub-selector navigate settings and photo playback."""
 
+from .. import preferences
 from ..assembly import assemble, constant, invoke, jump
 from .grid_z7 import tail
 
@@ -45,17 +46,14 @@ def install(plan, *, playback=False):
             photo_playback:
             uxth r1,r1; cmp r1,#{PLAYBACK_PAGE_TYPE}; bne done;
             {constant('r1', PLAYBACK_ACTIVE)} ldrb r1,[r1];
-            cmp r1,#1; bne done;
-            ldr r2,[r0,#8]; and r3,r2,#{CARDINAL_DIRECTIONS};
-            bic r2,r2,#{JOYSTICK_DIRECTIONS}; str r2,[r0,#8];
-            ldr r2,[r0]; orr.w r2,r2,r3; str r2,[r0];
+            cmp r1,#1; beq remap;
             bx lr;
         """
 
     # Translate the input service's copy before it computes edges. The
-    # original debounce and repeat logic sees the same bits as for the d-pad.
+    # original debounce and repeat logic sees the same bits as for the d-pad and OK.
     code = assemble(f"""
-        {constant('r1', PREFERENCE)} ldrh r1,[r1];
+        {constant('r1', preferences.address(plan, PREFERENCE))} ldrh r1,[r1];
         movw r2,#{ON_MARKER}; cmp r1,r2; bne done;
         {constant('r1', MENU_STACK)} ldr r1,[r1]; cbz r1,done;
         ldr r2,[r1,#8]; cbz r2,done;
@@ -63,7 +61,7 @@ def install(plan, *, playback=False):
         ldr r1,[r1]; cbz r1,done;
         ldr r1,[r1]; {constant('r2', MENU_ROOT)} cmp r1,r2; bne {other_root};
 
-        ldr r2,[r0,#8]; and r3,r2,#{CARDINAL_DIRECTIONS};
+        remap: ldr r2,[r0,#8]; and r3,r2,#{CARDINAL_DIRECTIONS};
         tst r2,#{JOYSTICK_CENTER};
         bic r2,r2,#{JOYSTICK_DIRECTIONS}; bic r2,r2,#{JOYSTICK_CENTER};
         str r2,[r0,#8];
@@ -92,5 +90,5 @@ def install(plan, *, playback=False):
     )
     if playback:
         plan.features["menu_joystick"]["photo_playback"] = dict(
-            task_phase=hex(PLAYBACK_ACTIVE), active_phase=1, page_type=PLAYBACK_PAGE_TYPE,
+            task_phase=hex(PLAYBACK_ACTIVE), active_phase=1, page_type=PLAYBACK_PAGE_TYPE, center="OK",
         )

@@ -13,10 +13,14 @@ from .features.display_type_a_z7 import build as compose
 
 
 def build_artifacts(source, signing_key, llvm_bin=None, *, module_only=False):
+    tool_path = str(llvm_bin) if llvm_bin is not None else None
+    clang, lld = (shutil.which(program, path=tool_path) for program in ("clang", "ld.lld"))
+    if not clang or not lld:
+        raise ValueError("Install Clang and LLD, or specify --llvm-bin")
     plan, features = compose(source, llvm_bin, af_on_af_c=True, focal_length=True,
                              playback_joystick=True, plan_class=card_plan.CardPlan)
     hooks, native_data, state_size = card_plan.layout(plan)
-    content, contract = card_plan.package(plan, hooks, native_data, state_size)
+    content, contract = card_plan.package(plan, hooks, native_data, state_size, clang, lld)
     public_key = subprocess.check_output(["openssl", "pkey", "-in", signing_key, "-pubout"])
     modulus = card_loader.public_modulus(public_key)
     app = card_loader.sign(content, signing_key)
@@ -33,10 +37,6 @@ def build_artifacts(source, signing_key, llvm_bin=None, *, module_only=False):
     if module_only:
         return None, app, report
 
-    tool_path = str(llvm_bin) if llvm_bin is not None else None
-    clang, lld = (shutil.which(program, path=tool_path) for program in ("clang", "ld.lld"))
-    if not clang or not lld:
-        raise ValueError("Install Clang and LLD, or specify --llvm-bin")
     eg, loader_report = card_loader.build_loader(plan.source, hooks, modulus, contract, clang, lld)
     report.update(loader_report, features=features)
     return eg, app, report
@@ -89,6 +89,7 @@ def main(argv=None):
             (args.output / "EG161080.BIN").write_bytes(eg)
             (args.output / "loader.main.bin").write_bytes(eg[:-2])
         (args.output / card_loader.CARD_NAME).write_bytes(app)
+        (args.output / card_plan.SETTINGS_NAME).write_bytes(card_plan.default_settings_file())
         (args.output / "build.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(f"{card_loader.CARD_NAME} SHA-256 {report['card_sha256']}")
         if eg is not None:

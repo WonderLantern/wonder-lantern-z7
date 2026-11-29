@@ -2,6 +2,7 @@
 
 import struct
 
+from .. import preferences
 from ..assembly import assemble, constant, invoke, jump
 from .focal_length_menu_z7 import DETAILED, OFF, PREFERENCE
 from .grid_z7 import tail
@@ -40,7 +41,7 @@ def install(plan):
         {invoke(FOCAL_GETTER)}
         {constant('r1', 400000)} cmp r0,r1; bhi unavailable;
         cmp r0,#100; blo unavailable;
-        {constant('r2', PREFERENCE)} ldrb r2,[r2]; cmp r2,#{OFF}; beq hidden;
+        {constant('r2', preferences.address(plan, PREFERENCE))} ldrb r2,[r2]; cmp r2,#{OFF}; beq hidden;
         {constant('r1', DISP)} ldrb r1,[r1];
         cmp r1,#4; beq hidden; cmp r1,#5; bhi hidden;
         cmp r2,#{DETAILED}; bne visible; cmp r1,#0; bne hidden;

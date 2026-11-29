@@ -158,17 +158,24 @@ def build(source, persistent=False, native_choice=False, extra_grids=False, four
     if native_choice:
         from .grid_native_z7 import configure
         configure(plan, functions, code, thirds_table, choices=choices if expanded else None)
+    if "off" in code:
+        sizes["off"] = 64
+        functions["off"] = plan.alloc(bytes(sizes["off"]))
     for name, text in code.items():
         plan.put(functions[name], assemble(text, functions[name], sizes[name]))
     dispatch = im.words(meta[4], 2)
     maps = []
-    for name, _, _, _, _ in choices[:-1]:
-        events = bytearray(im.read(dispatch[0], 17 * 16))
+    for name, _, _, _, _ in choices:
+        is_off = name == 'off'
+        if is_off and name not in functions:
+            maps.append(dispatch[1])
+            continue
+        events = bytearray(im.read(dispatch[int(is_off)], 17 * 16))
         activation_count = 0
         for index in range(17):
             event, fn, predicate, destination = struct.unpack_from('<4I', events, index * 16)
             if event in (0x239, 0x25F):
-                if (fn, predicate, destination) != (0x104F5589, 0, 0x3A1):
+                if (fn, predicate, destination) != (0x104F5593 if is_off else 0x104F5589, 0, 0x3A1):
                     raise ValueError('Unexpected native grid activation contract')
                 struct.pack_into('<I', events, index * 16 + 4, functions[name] | 1)
                 activation_count += 1
@@ -186,7 +193,7 @@ def build(source, persistent=False, native_choice=False, extra_grids=False, four
             struct.pack_into('<I', controls, index * 28 + 16, 0x1209)
         struct.pack_into('<I', controls, index * 28 + 24, control_id)
     control_table = plan.alloc(controls)
-    dispatch_table = plan.alloc(struct.pack(f'<{row_count}I', *maps, dispatch[1]))
+    dispatch_table = plan.alloc(struct.pack(f'<{row_count}I', *maps))
     boxes, labels_rect, values = [], [], []
     row_positions = (110, 180, 250, 320) if four_grids else (
         (96, 148, 200, 252, 304, 356) if extra_grids else (110, 214, 318))

@@ -1,5 +1,6 @@
 """Apply AF-C while the body AF-ON button is held on the Z7 C 3.80."""
 
+from .. import preferences
 from ..assembly import assemble, constant, invoke, jump
 from .iso_double_click_z7 import STATE as ISO_STATE
 
@@ -35,7 +36,7 @@ def install_input(plan):
         {constant('r4', STATE)}
         ldr r5,[r4];
         ldr r0,[r6,#{AF_ON_HELD}]; tst r0,#{AF_ON_MASK}; beq restore;
-        {constant('r0', PREFERENCE)} ldrh r0,[r0];
+        {constant('r0', preferences.address(plan, PREFERENCE))} ldrh r0,[r0];
         movw r1,#{ON_MARKER}; cmp r0,r1; bne restore;
         {invoke(0x10406238)} cmp r0,#0; bne restore;
         movw r0,#0x138d; {invoke(0x1015BA56)} cmp r0,#1; bne photo;

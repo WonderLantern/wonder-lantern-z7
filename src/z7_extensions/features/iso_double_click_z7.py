@@ -3,6 +3,7 @@
 import re
 import struct
 
+from .. import preferences
 from ..assembly import assemble, constant, invoke, jump
 from .grid_z7 import tail
 
@@ -51,7 +52,7 @@ def install_gesture(plan, af_on_handler=None, *, state_end=0):
         mov r4,r0;
         {invoke(af_on_handler) if af_on_handler else ""}
         {constant('r5', STATE)}
-        {constant('r0', PREFERENCE)} ldrh r0,[r0];
+        {constant('r0', preferences.address(plan, PREFERENCE))} ldrh r0,[r0];
         movw r1,#{ON_MARKER}; cmp r0,r1; bne stock;
 
         /* A turn of either command dial or another switch change ends a pair. */

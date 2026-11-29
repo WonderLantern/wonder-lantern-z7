@@ -21,6 +21,8 @@ READY, BUSY, ACTIVE = 1, 2, 3
 OPEN, READ, CLOSE, RAW_CLOSE = 0x102D8566, 0x102D86D8, 0x102D85F2, 0x1027BFCC
 PATH, CLEAR, SUCCESS = 0x102D8562, 0x10170A80, 0x04390080
 EVENT_MAP, STOCK_CALLBACK = 0x112E7CFC, 0x10404F88
+AUTO_SITE, CLOCK = 0x10430256, 0x101F50CC
+AUTO_ATTEMPTS, AUTO_INTERVAL = 8, 500
 
 
 def public_modulus(public_key):
@@ -93,7 +95,8 @@ def build_loader(stock, hooks, key, contract_data, clang, lld):
         raise ValueError("Unexpected stock state or d9 activation event table")
 
     state = STATE
-    heap_end = (MODULE + MAX_FILE + 1 + 63) & ~63
+    auto_state = (MODULE + MAX_FILE + 1 + 63) & ~63
+    heap_end = auto_state + 64
     verifier = plan.alloc(verifier_code(plan.address, clang, lld))
     modulus = plan.alloc(key)
     contract = plan.alloc(contract_data)
@@ -107,6 +110,7 @@ def build_loader(stock, hooks, key, contract_data, clang, lld):
 
     initialize = add("initialize", f"""
         {c('r1', state)} movs r0,#{READY}; str r0,[r1];
+        {c('r1', auto_state)} movs r0,#0; str r0,[r1]; str r0,[r1,#4];
         {c('r1', grid_z7.CURSOR)} {c('r0', heap_end)} str r0,[r1];
         {c('r0', MODULE)} pop.w {{r4,lr}}; {tail(0x101E3BB8)}
     """)
@@ -126,7 +130,7 @@ def build_loader(stock, hooks, key, contract_data, clang, lld):
         {c('r7', MODULE)} mov r0,r7; ldr r1,[sp,#40]; {c('r2', modulus)} {c('r3', contract)}
         {call(verifier)} cmp r0,#1; bne retry;
 
-        mov r0,r7; {c('r1', heap_end)}
+        mov r0,r7; {c('r1', auto_state)}
         clean: mcr p15,0,r0,c7,c11,1; adds r0,#32; cmp r0,r1; blo clean;
         dsb ish; movs r0,#0; mcr p15,0,r0,c7,c1,0; dsb ish; isb;
 
@@ -150,6 +154,21 @@ def build_loader(stock, hooks, key, contract_data, clang, lld):
         msr APSR_nzcvq,r4; pop.w {{r0-r5,r12,pc}};
     """)
 
+    # Run from the native shooting-monitor battery draw, like the widget entry
+    # in the reference project. Do not read media from the early heap hook.
+    auto = add("auto", f"""
+        push.w {{r0-r5,r12,lr}}; sub sp,#8; mrs r4,apsr;
+        {c('r0', state)} ldr r0,[r0]; cmp r0,#{READY}; bne done;
+        {c('r5', auto_state)} ldr r0,[r5]; cmp r0,#{AUTO_ATTEMPTS}; bhs done;
+        mov r0,sp; {call(CLOCK)}
+        ldr r1,[sp,#4]; ldr r0,[r5]; cbz r0,attempt;
+        ldr r2,[r5,#4]; subs r2,r1,r2; cmp.w r2,#{AUTO_INTERVAL}; blo done;
+        attempt: str r1,[r5,#4]; adds r0,#1; str r0,[r5]; {call(load)}
+        done: msr APSR_nzcvq,r4; add sp,#8; pop.w {{r0-r5,r12,pc}};
+    """)
+    if not any(hook.site == AUTO_SITE and not hook.pointer for hook in hooks):
+        raise ValueError("Shooting monitor startup dispatch is missing")
+
     plan.edit(grid_z7.HEAP_SITE, jump(grid_z7.HEAP_SITE, initialize, 12),
               "Reserve card module RAM", grid_z7.HEAP_EXPECTED)
     for index, event in ((5, 0x239), (8, 0x252), (10, 0x25F)):
@@ -164,7 +183,9 @@ def build_loader(stock, hooks, key, contract_data, clang, lld):
             stock_code = tail(struct.unpack("<I", hook.stock)[0])
         else:
             stock_code = relocate(image, hook.site, hook.stock)
+        auto_prefix = f"push.w {{r12,lr}}; {call(auto)} pop.w {{r12,lr}};" if hook.site == AUTO_SITE else ""
         target = add(f"dispatch_{hook.site:08x}", f"""
+            {auto_prefix}
             sub sp,#12; str r2,[sp]; str r3,[sp,#4]; mrs r3,apsr; str r3,[sp,#8];
             {c('r2', state)} ldr r2,[r2]; cmp r2,#{ACTIVE}; bne original;
             dmb ish; isb; {c('r2', MODULE)} ldr r3,[r2,#{HEADER + 4 * slot}];
@@ -180,5 +201,7 @@ def build_loader(stock, hooks, key, contract_data, clang, lld):
     eg, report = plan.finish()
     report.update(preset="z7-signed-card-v16-experimental", main_payload_sha256=hashlib.sha256(eg[:-2]).hexdigest(),
                   loader_functions=functions, module_base=hex(MODULE), verifier=hex(verifier),
-                  public_modulus=hex(modulus), contract_address=hex(contract), state_address=hex(state))
+                  public_modulus=hex(modulus), contract_address=hex(contract), state_address=hex(state),
+                  auto_load=dict(site=hex(AUTO_SITE), retry_ram=hex(auto_state),
+                                 attempts=AUTO_ATTEMPTS, retry_ms=AUTO_INTERVAL))
     return eg, report
