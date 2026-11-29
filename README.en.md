@@ -2,7 +2,7 @@
 
 Experimental V1.6 card extensions for the Nikon Z7 running C 3.80. The module provides 3×3 and 2×2 grids, a combined histogram and horizon, a Type A horizon, battery percentage, focal length, f8 double-press ISO, f9 temporary AF-C, and f10 joystick navigation in MENU and photo playback. Playback remaps the four directions and retains the original center-button action.
 
-Supply your own unmodified `Z_7_0380.bin`. The build produces the resident loader `EG161080.BIN` and the signed card module `Z7APP.BIN`. Installation and physical-card playback remain unverified for this build. [Implementation and validation](docs/DISPLAY_V4.md) · [Risk notice](RISK_NOTICE.md)
+Supply your own unmodified `Z_7_0380.bin`. The build produces the resident loader `EG161080.BIN` and the signed card module `Z7APP.BIN`. Installation and physical-card playback remain unverified for this build. [Implementation and validation](docs/SIDELOADING.md) · [Risk notice](RISK_NOTICE.md)
 
 ## Build
 
