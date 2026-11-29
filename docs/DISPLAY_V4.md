@@ -18,9 +18,9 @@ d9 原厂导航事件是加载触发点。缺卡、缺文件、签名错误及�
 构建、模块更新及外部 QEMU 选项见 [README](../README.md)。可对私有构建输出运行以下 ARM 检查。
 
 ```bash
-python -m pip install './z7-firmware-extensions[verify]'
+python -m pip install '.[verify]'
 Z7_CARD_BUILD=.private/build/card-v16 \
-  python -m unittest discover -s z7-firmware-extensions/tests
+  python -m unittest discover -s tests
 ```
 
 ARM 检查用原厂文件接口夹具运行加载器、签名验证、原厂 RAM 检查和模块内 f10 映射。辅助 QEMU 使用合成外设与原厂按键路径。物理上卡、挂载、待机、照片翻页及机身更新需要对应硬件证据。

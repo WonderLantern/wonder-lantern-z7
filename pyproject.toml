@@ -7,7 +7,7 @@ name = "z7-firmware-extensions"
 version = "1.6.0"
 description = "Signed card extensions for Nikon Z7 C 3.80"
 requires-python = ">=3.10"
-license-files = ["LICENSE", "licenses/Wonder-Lantern.txt", "THIRD_PARTY_NOTICES.md"]
+license-files = ["LICENSE", "licenses/*.txt", "THIRD_PARTY_NOTICES.md"]
 dependencies = ["keystone-engine==0.9.2", "capstone==5.0.7"]
 
 [project.scripts]

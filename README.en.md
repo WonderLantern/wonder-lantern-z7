@@ -9,7 +9,7 @@ Supply your own unmodified `Z_7_0380.bin`. The build produces the resident loade
 Install Python 3.10+, Clang, LLD and OpenSSL. Use Python 3.12+ when also building QEMU. Run from this repository. Keep the same private key for future module updates.
 
 ```bash
-python -m pip install ./z7-firmware-extensions
+python -m pip install .
 z7-extensions keygen --key .private/keys/z7.pem --public-key .private/keys/z7.pub.pem
 z7-extensions build --source /path/to/Z_7_0380.bin --key .private/keys/z7.pem \
   --output .private/build/card-v16 --no-qemu
@@ -25,4 +25,4 @@ On each cold boot, open Custom Settings → Shooting/display → d9 Framing grid
 
 The same file is used on supported XQD and CFexpress Type B cards through the camera's file API. Media-specific mount, wake and cold-boot behavior require physical verification. [Nikon C 3.80 download and media requirements](https://downloadcenter.nikonimglib.com/en/download/fw/558.html)
 
-[中文](README.md) · [Credits and licenses](z7-firmware-extensions/THIRD_PARTY_NOTICES.md)
+[中文](README.md) · [Credits and licenses](THIRD_PARTY_NOTICES.md)

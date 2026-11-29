@@ -4,7 +4,7 @@ Copyright (c) 2026 Z30 Firmware Extensions contributors
 
 Scope: this license covers the original project code and documentation except
 files marked under the Wonder Lantern Community License in
-licenses/Wonder-Lantern.txt. Third-party software and Nikon firmware/resources
+the accompanying Wonder-Lantern.txt. Third-party software and Nikon firmware/resources
 are not relicensed by this file.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

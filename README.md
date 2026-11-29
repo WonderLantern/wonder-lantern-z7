@@ -9,13 +9,13 @@
 需要 Python 3.10+、Clang、LLD 和 OpenSSL。若同时构建模拟器，使用 Python 3.12+。以下命令在本仓库根目录执行。签名密钥只需生成一次。
 
 ```bash
-python -m pip install ./z7-firmware-extensions
+python -m pip install .
 z7-extensions keygen --key .private/keys/z7.pem --public-key .private/keys/z7.pub.pem
 z7-extensions build --source /path/to/Z_7_0380.bin --key .private/keys/z7.pem \
   --output .private/build/card-v16 --no-qemu
 ```
 
-可用 `python z7-firmware-extensions/patch.py` 代替 `z7-extensions`。若 Clang 和 LLD 未加入 PATH，传入 `--llvm-bin /path/to/llvm/bin`。输出包括实验 EG、QEMU 用 `loader.main.bin`、卡模块和记录散列的 `build.json`。
+可用 `python patch.py` 代替 `z7-extensions`。若 Clang 和 LLD 未加入 PATH，传入 `--llvm-bin /path/to/llvm/bin`。输出包括实验 EG、QEMU 用 `loader.main.bin`、卡模块和记录散列的 `build.json`。
 
 默认仅构建固件。若要同时构建模拟器，另行克隆 [FenchylFeng/z7-qemu](https://github.com/FenchylFeng/z7-qemu)，将 `--no-qemu` 换成 `--with-qemu /path/to/z7-qemu`。可用 `--qemu-work-dir` 和 `--qemu-archive` 复用外部构建目录和上游压缩包。
 
@@ -27,4 +27,4 @@ z7-extensions build --source /path/to/Z_7_0380.bin --key .private/keys/z7.pem \
 
 Z7 C 3.80 支持兼容的 XQD 和 CFexpress Type B。两种卡使用同一份模块，加载器只调用原厂文件接口读取 `A:\Z7APP.BIN`。物理卡的挂载、冷启动和待机唤醒需分别验证。尼康说明，官方更新从 C 2.10 或更早版本开始时须用 XQD。 [尼康 C 3.80 下载说明](https://downloadcenter.nikonimglib.com/en/download/fw/558.html)
 
-[English](README.en.md) · [致谢与许可](z7-firmware-extensions/THIRD_PARTY_NOTICES.md)
+[English](README.en.md) · [致谢与许可](THIRD_PARTY_NOTICES.md)
