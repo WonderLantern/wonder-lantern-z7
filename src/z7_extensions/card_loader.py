@@ -1,21 +1,19 @@
 """Build the resident Z7 card loader and its stock-path dispatchers."""
 
 import hashlib
-import os
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
 
 from .assembly import assemble, constant as c, invoke as call, jump
-from .card_plan import HEADER, MAX_FILE, MODULE, relocate
+from .card_plan import ABI, HEADER, MAX_FILE, MODULE, relocate
 from .features import grid_z7
 from .features.grid_z7 import tail
 from .plan import Plan
 
 CARD_NAME = "Z7APP.BIN"
 CARD_PATH = b"A:\\Z7APP.BIN\0"
-SIGNATURE_SIZE = 256
 STATE = 0xA1833558
 READY, BUSY, ACTIVE = 1, 2, 3
 OPEN, READ, CLOSE, RAW_CLOSE = 0x102D8566, 0x102D86D8, 0x102D85F2, 0x1027BFCC
@@ -25,57 +23,23 @@ AUTO_SITE, CLOCK = 0x10430256, 0x101F50CC
 AUTO_ATTEMPTS, AUTO_INTERVAL = 8, 500
 
 
-def public_modulus(public_key):
-    info = subprocess.check_output(["openssl", "rsa", "-pubin", "-text", "-noout"],
-                                   input=public_key).decode("ascii")
-    if "Exponent: 65537 " not in info:
-        raise ValueError("Expected RSA exponent 65537")
-    modulus = subprocess.check_output(["openssl", "rsa", "-pubin", "-modulus", "-noout"],
-                                      input=public_key).decode("ascii")
-    key = bytes.fromhex(modulus.strip().removeprefix("Modulus="))
-    if len(key) != SIGNATURE_SIZE or not key[0] & 0x80 or not key[-1] & 1:
-        raise ValueError("Expected a 2048-bit odd RSA modulus")
-    return key
-
-
-def generate_key(private_key, public_key):
-    if private_key.exists() or public_key.exists():
-        raise FileExistsError("Choose unused key paths")
-    private_key.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    public_key.parent.mkdir(parents=True, exist_ok=True)
-    with os.fdopen(os.open(private_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
-        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
-                       stdout=out, stderr=subprocess.DEVNULL, check=True)
-    with public_key.open("xb") as out:
-        subprocess.run(["openssl", "pkey", "-in", private_key, "-pubout"], stdout=out, check=True)
-
-
-def sign(content, private_key):
-    content = bytes(content)
-    signature = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", private_key,
-                                         "-sigopt", "rsa_padding_mode:pkcs1"], input=content)
-    if len(signature) != SIGNATURE_SIZE:
-        raise ValueError("Expected a 2048-bit RSA signature")
-    return content + signature
-
-
 def verifier_code(address, clang, lld):
     with tempfile.TemporaryDirectory(prefix="z7-app-verify-") as temporary:
         work = Path(temporary)
         objects = []
-        for filename in ("card_signature.c", "card_sha256.c"):
+        for filename in ("card_check.c", "card_sha256.c"):
             obj = work / (filename + ".o")
             subprocess.run([clang, "--target=arm-none-eabi", "-mcpu=cortex-a15",
                             "-mthumb", "-mfloat-abi=soft", "-Os", "-ffreestanding", "-fno-builtin",
                             "-Wall", "-Wextra", "-Werror",
-                            "-c", Path(__file__).with_name(filename),
+                            f"-DCARD_ABI={ABI}", "-c", Path(__file__).with_name(filename),
                             "-o", obj], check=True)
             objects.append(obj)
         layout = work / "verify.ld"
-        layout.write_text(f"""ENTRY(authorize_module)
+        layout.write_text(f"""ENTRY(check_module)
 SECTIONS {{
  . = {address:#x};
- .text : {{ *card_signature.c.o(.text.check) *(.text*) }}
+ .text : {{ *card_check.c.o(.text.check) *(.text*) }}
  .rodata : {{ *(.rodata*) }}
  /DISCARD/ : {{ *(.ARM.exidx*) *(.ARM.extab*) *(.comment*) *(.ARM.attributes*) }}
 }}
@@ -86,7 +50,7 @@ SECTIONS {{
         return binary.read_bytes()
 
 
-def build_loader(stock, hooks, key, contract_data, clang, lld):
+def build_loader(stock, hooks, contract_data, clang, lld):
     plan = Plan(stock)
     image = plan.image
     if (image.read(STATE, 4) != bytes(4)
@@ -98,7 +62,6 @@ def build_loader(stock, hooks, key, contract_data, clang, lld):
     auto_state = (MODULE + MAX_FILE + 1 + 63) & ~63
     heap_end = auto_state + 64
     verifier = plan.alloc(verifier_code(plan.address, clang, lld))
-    modulus = plan.alloc(key)
     contract = plan.alloc(contract_data)
     filename = plan.alloc(CARD_PATH)
     functions = {}
@@ -127,7 +90,7 @@ def build_loader(stock, hooks, key, contract_data, clang, lld):
         add r3,sp,#40; {call(READ)} mov r6,r0;
         mov r0,sp; {call(CLOSE)} cmp r0,r5; bne raw_close;
         cmp r6,r5; bne retry;
-        {c('r7', MODULE)} mov r0,r7; ldr r1,[sp,#40]; {c('r2', modulus)} {c('r3', contract)}
+        {c('r7', MODULE)} mov r0,r7; ldr r1,[sp,#40]; {c('r2', contract)}
         {call(verifier)} cmp r0,#1; bne retry;
 
         mov r0,r7; {c('r1', auto_state)}
@@ -196,12 +159,12 @@ def build_loader(stock, hooks, key, contract_data, clang, lld):
         """)
         replacement = (struct.pack("<I", target | 1) if hook.pointer
                        else jump(hook.site, target, len(hook.stock)))
-        plan.edit(hook.site, replacement, "Dispatch to authenticated card module", hook.stock)
+        plan.edit(hook.site, replacement, "Dispatch to validated card module", hook.stock)
 
     eg, report = plan.finish()
-    report.update(preset="z7-signed-card-v16-experimental", main_payload_sha256=hashlib.sha256(eg[:-2]).hexdigest(),
+    report.update(preset="z7-card-abi4-experimental", main_payload_sha256=hashlib.sha256(eg[:-2]).hexdigest(),
                   loader_functions=functions, module_base=hex(MODULE), verifier=hex(verifier),
-                  public_modulus=hex(modulus), contract_address=hex(contract), state_address=hex(state),
+                  contract_address=hex(contract), state_address=hex(state),
                   auto_load=dict(site=hex(AUTO_SITE), retry_ram=hex(auto_state),
                                  attempts=AUTO_ATTEMPTS, retry_ms=AUTO_INTERVAL))
     return eg, report

@@ -1,4 +1,4 @@
-"""Link the existing feature code into signed card RAM and inventory its hooks."""
+"""Link feature code into card RAM and inventory its loader hooks."""
 
 from dataclasses import dataclass
 import hashlib
@@ -20,10 +20,11 @@ MODULE = 0xA9700000
 HEADER = 64
 SLOTS = 64
 CODE_OFFSET = HEADER + 4 * SLOTS
-ABI = 3
+ABI = 4
+DIGEST_SIZE = 32
 SETTINGS_NAME = "Z7MENU.DAT"
 SETTINGS_MAGIC = 0x3143375A
-MAX_FILE = HEADER + 32768 + 256
+MAX_FILE = HEADER + 32768 + DIGEST_SIZE
 
 
 @dataclass(frozen=True)
@@ -205,7 +206,18 @@ def initializer(plan, ram, state_size, load_settings):
     ]), plan.address, 2048))
 
 
-def package(plan, hooks, ram, state_size, clang, lld):
+def loader_contract(hooks, ram, state_size):
+    if not 0 < len(hooks) <= SLOTS:
+        raise ValueError("Unexpected number of card dispatch slots")
+    fields = [
+        struct.pack("<II", ABI, state_size),
+        *(struct.pack("<III", hook.site, len(hook.stock), hook.pointer) + hook.stock for hook in hooks),
+        *(struct.pack("<II", address, len(before)) + before for address, (before, _) in sorted(ram.items())),
+    ]
+    return hashlib.sha256(b"".join(fields)).digest() + struct.pack("<I", len(hooks))
+
+
+def package(plan, hooks, ram, state_size, contract, clang, lld):
     load_settings = compile_settings(plan, clang, lld)
     init = initializer(plan, ram, state_size, load_settings)
     grid = hex(plan.card_preferences[grid_native_z7.RAW])
@@ -213,21 +225,13 @@ def package(plan, hooks, ram, state_size, clang, lld):
                                           save=hex(plan.card_save), grid=grid)
     plan.features["grid"].update(choice_persistence=SETTINGS_NAME, state=grid, state_bytes=4)
     plan.features["grid_native"].update(raw_scalar=grid, stock_scalar=hex(grid_native_z7.RAW))
-    if not 0 < len(hooks) <= SLOTS:
-        raise ValueError("Unexpected number of card dispatch slots")
     offsets = [hook.target - MODULE for hook in hooks]
     if any(not CODE_OFFSET <= offset < plan.address - MODULE or offset % 4 for offset in offsets):
         raise ValueError("A feature entry lies outside card code")
-    contract_data = [
-        struct.pack("<II", ABI, state_size),
-        *(struct.pack("<III", hook.site, len(hook.stock), hook.pointer) + hook.stock for hook in hooks),
-        *(struct.pack("<II", address, len(before)) + before for address, (before, _) in sorted(ram.items())),
-    ]
-    digest = hashlib.sha256(b"".join(contract_data)).digest()
     table = struct.pack("<64I", *offsets, *([0] * (SLOTS - len(hooks))))
     header = struct.pack("<4sHHIII32s12x", b"Z7AP", ABI, HEADER,
-                         len(table) + len(plan.tail), len(hooks), init - MODULE, digest)
+                         len(table) + len(plan.tail), len(hooks), init - MODULE, contract[:DIGEST_SIZE])
     content = header + table + plan.tail
-    if len(content) + 256 > MAX_FILE:
-        raise ValueError("Signed module exceeds reserved RAM")
-    return content, digest + struct.pack("<I", len(hooks))
+    if len(content) + DIGEST_SIZE > MAX_FILE:
+        raise ValueError("Card module exceeds reserved RAM")
+    return content + hashlib.sha256(content).digest()

@@ -33,9 +33,9 @@ their terms or promise that a disclaimer is enforceable in every jurisdiction.
 ## Narrow experimental scope
 
 This preview targets the **original Nikon Z7, C 3.80, without the paid RAW-video
-upgrade**. Compatibility is limited to that model and firmware version. Physical installation,
-card mounting, standby and recovery are unverified for the signed card build.
-The earlier integrated build's owner reports do not cover this new loader.
+upgrade**. Compatibility is limited to that model and firmware version. The operator
+reported successful on-camera installation and physical memory card use with
+the ABI 4 loader. Standby and emergency recovery remain unverified.
 
 Do not equate a clean checksum with safe firmware. Do not interrupt an update
 already running. Preserved stock update files are not a full flash/calibration

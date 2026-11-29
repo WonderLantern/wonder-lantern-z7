@@ -1,4 +1,4 @@
-"""Build the signed Z7 C 3.80 card module and optional resident loader."""
+"""Build the Z7 C 3.80 card module and resident loader."""
 
 import argparse
 import hashlib
@@ -12,7 +12,7 @@ from . import card_loader, card_plan
 from .features.display_type_a_z7 import build as compose
 
 
-def build_artifacts(source, signing_key, llvm_bin=None, *, module_only=False):
+def build_artifacts(source, llvm_bin=None, *, action="build"):
     tool_path = str(llvm_bin) if llvm_bin is not None else None
     clang, lld = (shutil.which(program, path=tool_path) for program in ("clang", "ld.lld"))
     if not clang or not lld:
@@ -20,38 +20,30 @@ def build_artifacts(source, signing_key, llvm_bin=None, *, module_only=False):
     plan, features = compose(source, llvm_bin, af_on_af_c=True, focal_length=True,
                              playback_joystick=True, plan_class=card_plan.CardPlan)
     hooks, native_data, state_size = card_plan.layout(plan)
-    content, contract = card_plan.package(plan, hooks, native_data, state_size, clang, lld)
-    public_key = subprocess.check_output(["openssl", "pkey", "-in", signing_key, "-pubout"])
-    modulus = card_loader.public_modulus(public_key)
-    app = card_loader.sign(content, signing_key)
+    contract = card_plan.loader_contract(hooks, native_data, state_size)
     report = {
         "abi": card_plan.ABI,
         "contract_sha256": contract[:32].hex(),
-        "card_sha256": hashlib.sha256(app).hexdigest(),
-        "card_bytes": len(app),
         "dispatch_slots": len(hooks),
-        "trusted_modulus_sha256": hashlib.sha256(modulus).hexdigest(),
         "features": features,
         "camera_verified": False,
     }
-    if module_only:
-        return None, app, report
-
-    eg, loader_report = card_loader.build_loader(plan.source, hooks, modulus, contract, clang, lld)
-    report.update(loader_report, features=features)
+    eg = app = None
+    if action != "loader":
+        app = card_plan.package(plan, hooks, native_data, state_size, contract, clang, lld)
+        report.update(card_sha256=hashlib.sha256(app).hexdigest(), card_bytes=len(app))
+    if action != "module":
+        eg, loader_report = card_loader.build_loader(plan.source, hooks, contract, clang, lld)
+        report.update(loader_report, features=features)
     return eg, app, report
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    keygen = sub.add_parser("keygen", help="Generate a private signing key and a shareable public key")
-    keygen.add_argument("--key", required=True, type=Path)
-    keygen.add_argument("--public-key", required=True, type=Path)
-    for action in ("build", "module"):
+    for action in ("build", "module", "loader"):
         command = sub.add_parser(action)
         command.add_argument("--source", required=True, type=Path)
-        command.add_argument("--key", required=True, type=Path)
         command.add_argument("--output", required=True, type=Path, help="A new output directory")
         command.add_argument("--llvm-bin", type=Path)
         if action == "build":
@@ -62,9 +54,6 @@ def main(argv=None):
             command.add_argument("--qemu-archive", type=Path)
     args = parser.parse_args(argv)
     try:
-        if args.action == "keygen":
-            card_loader.generate_key(args.key, args.public_key)
-            return 0
         if args.output.exists():
             parser.error("--output must be a new directory")
         qemu_command = None
@@ -80,18 +69,19 @@ def main(argv=None):
                 qemu_command += ["--archive", str(args.qemu_archive.resolve())]
         elif args.action == "build" and (args.qemu_work_dir or args.qemu_archive):
             parser.error("QEMU options require --with-qemu")
-        eg, app, report = build_artifacts(args.source.read_bytes(), args.key, args.llvm_bin,
-                                          module_only=args.action == "module")
+        eg, app, report = build_artifacts(args.source.read_bytes(), args.llvm_bin, action=args.action)
         if qemu_command:
             subprocess.run(qemu_command, cwd=external, check=True)
         args.output.mkdir(parents=True, exist_ok=False)
         if eg is not None:
             (args.output / "EG161080.BIN").write_bytes(eg)
             (args.output / "loader.main.bin").write_bytes(eg[:-2])
-        (args.output / card_loader.CARD_NAME).write_bytes(app)
-        (args.output / card_plan.SETTINGS_NAME).write_bytes(card_plan.default_settings_file())
+        if app is not None:
+            (args.output / card_loader.CARD_NAME).write_bytes(app)
+            (args.output / card_plan.SETTINGS_NAME).write_bytes(card_plan.default_settings_file())
         (args.output / "build.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        print(f"{card_loader.CARD_NAME} SHA-256 {report['card_sha256']}")
+        if app is not None:
+            print(f"{card_loader.CARD_NAME} SHA-256 {report['card_sha256']}")
         if eg is not None:
             print(f"EG161080.BIN SHA-256 {report['sha256']}")
         return 0

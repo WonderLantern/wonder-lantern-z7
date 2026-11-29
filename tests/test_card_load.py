@@ -1,5 +1,6 @@
 """Exercise the built resident loader in ARM with the native file ABI stubbed."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -191,12 +192,29 @@ class CardLoadTests(unittest.TestCase):
         self.assertEqual(state, loader.READY)
         self.assertEqual(calls, ["open"] * loader.AUTO_ATTEMPTS)
 
-    def test_authenticated_module_publishes_data(self):
+    def test_valid_module_publishes_data(self):
         state, grid, custom, calls = self.run_load(self.app)
         self.assertEqual(state, loader.ACTIVE)
         self.assertEqual(grid, int(self.report["features"]["grid"]["metadata"], 16))
         self.assertEqual(custom, 0x00080037)
         self.assertEqual(calls, ["open", "read", "close"])
+
+    def test_same_loader_accepts_two_compatible_module_payloads(self):
+        updated = bytearray(self.app[:-32] + b"\0\0\0\0")
+        struct.pack_into("<I", updated, 8, len(updated) - 64)
+        updated += hashlib.sha256(updated).digest()
+        self.assertNotEqual(updated, self.app)
+        for app in (self.app, updated):
+            with self.subTest(length=len(app)):
+                self.assertEqual(self.run_load(app)[0], loader.ACTIVE)
+
+    def test_valid_digest_does_not_override_abi_or_contract(self):
+        for offset in (4, 20):
+            with self.subTest(offset=offset):
+                changed = bytearray(self.app[:-32])
+                changed[offset] ^= 1
+                changed += hashlib.sha256(changed).digest()
+                self.assertEqual(self.run_load(changed)[0], loader.READY)
 
     def test_invalid_file_keeps_stock_tables(self):
         cases = [(None, False), (self.app[:-1], False),
