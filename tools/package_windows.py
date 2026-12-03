@@ -1,4 +1,4 @@
-"""Package the ABI 5 loader generator as a Windows x64 executable."""
+"""Package the V2.1 (ABI 5) loader generator as a Windows x64 executable."""
 
 import argparse
 from importlib.metadata import distribution
@@ -17,8 +17,8 @@ from z7_extensions.container import extract_eg
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "Z7_FirmwarePatch_ABI5"
-LOADER_SHA256 = "144d20516734ad4d72317e443d0de8d2972d494ffdf2414c6b852f718e100740"
+NAME = "Z7_FirmwarePatch_V2.1"
+LOADER_SHA256 = "1e503de4c6b87877b1330a9c8ec56bda2d6ac23191831ae2c8d83e5064b487de"
 
 
 def main():

@@ -26,17 +26,19 @@ v2.1 also includes all the features from v2.0.
 
 The developer verified the v2.1 features on a Nikon Z7. [Implementation and validation](docs/SIDELOADING.md)
 
-## v2.0 portable Windows tool
+## v2.1 portable Windows tool
 
-`Z7_FirmwarePatch_V2.0.exe` is a single-file tool for Windows x64. Double-click to run it without installing Python or LLVM. It generates the resident loader `EG161080.BIN` locally and supports each `Z7APP.BIN` version with a matching ABI contract. [Package from source](#package-the-portable-windows-tool)
+`Z7_FirmwarePatch_V2.1.exe` is a single-file tool for Windows x64. Double-click to run it without installing Python or LLVM. It generates the ABI 5 loader `EG161080.BIN` locally and supports each `Z7APP.BIN` version with a matching ABI contract. [Package from source](#package-the-portable-windows-tool)
 
 1. Download the original Nikon Z7 C 3.80 firmware, `Z_7_0380.bin`. [Nikon Download Center](https://downloadcenter.nikonimglib.com/en/download/fw/558.html)
 2. Open the tool. Click **选择文件** (Choose file) and select the original firmware. Click **选择位置** (Choose folder) and select a folder that does not already contain `EG161080.BIN`.
-3. Click **生成V2.0固件** (Generate V2.0 firmware), read the risk notice, and click **同意并生成固件** (Agree and generate). The tool checks the original firmware's SHA-256 and saves `EG161080.BIN` after the generated loader passes SHA-256 and CRC checks.
+3. Click **生成V2.1固件** (Generate V2.1 firmware), read the risk notice, and click **同意并生成固件** (Agree and generate). The tool checks the original firmware's SHA-256 and saves `EG161080.BIN` after the generated loader passes SHA-256 and CRC checks.
 
 ## Flashing steps
 
 Flashing experimental firmware can cause data loss or permanently prevent the camera from starting. An emergency recovery procedure has yet to be verified. [Risk notice](RISK_NOTICE.md)
+
+When upgrading from v2.0 (ABI 4), update both the camera loader and the card module. Keep your existing `Z7MENU.DAT`.
 
 1. Confirm that the camera is an original Nikon Z7 running C 3.80 without the paid RAW video upgrade.
 2. For v2.1, generate the EG `EG161080.BIN` with its portable tool and obtain the card module `Z7APP.BIN` from that GitHub Release. Download `Z7MENU.DAT` for first use.
@@ -87,14 +89,14 @@ To build QEMU as well, pass the separate checkout with `-QemuCheckout`. Use `-Qe
 
 #### Package the portable Windows tool
 
-Prepare the Windows build environment above. Set `$loaderSha256` to the `sha256` value in your build's `build.json`. The packager builds the loader from the original firmware and source code, checks the supplied hash, and embeds the loader patch and verification data. Users supply the original firmware at runtime.
+Prepare the Windows build environment above. The packager builds the loader from the original firmware and source code, checks the v2.1 reference SHA-256 by default, and embeds the loader patch and verification data. Users supply the original firmware at runtime.
 
 ```powershell
 .\.private\venv-windows\Scripts\python.exe -m pip install 'PyInstaller==6.22.3'
-.\.private\venv-windows\Scripts\python.exe tools/package_windows.py --source 'C:\path\to\Z_7_0380.bin' --expected-sha256 $loaderSha256
+.\.private\venv-windows\Scripts\python.exe tools/package_windows.py --source 'C:\path\to\Z_7_0380.bin'
 ```
 
-The default output is `.private/dist/abi5/Z7_FirmwarePatch_ABI5.exe`. Use `--llvm-bin` to select the LLVM directory and `--output` to select a new output directory.
+The default output is `.private/dist/abi5/Z7_FirmwarePatch_V2.1.exe`. Use `--llvm-bin` to select the LLVM directory and `--output` to select a new output directory. When packaging a local build, pass the loader's `sha256` from its `build.json` with `--expected-sha256`.
 
 ## Card and activation
 

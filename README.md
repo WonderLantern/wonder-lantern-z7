@@ -26,27 +26,29 @@
 
 v2.1 功能已通过开发者的尼康 Z7 实机验证。 [实现与验证](docs/SIDELOADING.md)
 
-## v2.0 Windows 免安装工具
+## v2.1 Windows 免安装工具
 
-`Z7_FirmwarePatch_V2.0.exe` 是面向 Windows x64 的单文件工具，双击即可运行，无需安装 Python 或 LLVM。它在本地生成机身加载器 `EG161080.BIN`，可搭配 ABI 合同匹配的各版 `Z7APP.BIN`。 [从源码打包](#打包-windows-免安装工具)
+`Z7_FirmwarePatch_V2.1.exe` 是面向 Windows x64 的单文件工具，双击即可运行，无需安装 Python 或 LLVM。它在本地生成 ABI 5 机身加载器 `EG161080.BIN`，可搭配 ABI 合同匹配的各版 `Z7APP.BIN`。 [从源码打包](#打包-windows-免安装工具)
 
 1. 下载初代 Z7 C 3.80 的原厂固件 `Z_7_0380.bin`。 [尼康下载中心](https://downloadcenter.nikonimglib.com/zh-cn/download/fw/558.html)
 2. 打开工具，点击「选择文件」选中原厂固件，再点击「选择位置」指定保存目录。若目录中已有 `EG161080.BIN`，请选择其他目录。
-3. 点击「生成V2.0固件」，阅读风险提示后选择「同意并生成固件」。程序会校验原厂固件的 SHA-256，并在生成的完整 EG 通过 SHA-256 和 CRC 校验后保存为 `EG161080.BIN`。
+3. 点击「生成V2.1固件」，阅读风险提示后选择「同意并生成固件」。程序会校验原厂固件的 SHA-256，并在生成的完整 EG 通过 SHA-256 和 CRC 校验后保存为 `EG161080.BIN`。
 
 ## 刷写步骤
 
 刷写实验性固件可能导致数据丢失或相机永久无法启动。目前尚无经过验证的应急恢复方案。 [风险说明](RISK_NOTICE.md)
 
+从 v2.0（ABI 4）升级时，须同时更新机身加载器和卡模块。已有的 `Z7MENU.DAT` 可继续使用。
+
 1. 确认机身为初代尼康 Z7，当前固件为 C 3.80，且未安装付费 RAW 视频升级。
-2. 安装 v2.1 时，用对应的免安装工具生成固件 `EG161080.BIN`，并从该版本的 GitHub Release 获取卡模块`Z7APP.BIN`。初次使用本仓库的固件使还需下载 `Z7MENU.DAT`。
+2. 安装 v2.1 时，用对应的免安装工具生成固件 `EG161080.BIN`，并从该版本的 GitHub Release 获取卡模块 `Z7APP.BIN`。初次使用时还需下载 `Z7MENU.DAT`。
 3. 备份相机设定和卡内数据。删除之前存有的固件文件，将 `EG161080.BIN`、`Z7APP.BIN`、`Z7MENU.DAT` 复制到卡的根目录（如果已有 `Z7MENU.DAT` 则不必覆盖）。核对卡上固件文件的 SHA-256 后，安全弹出存储卡。
 4. 在相机关机时插卡，使用充满电的电池开机，并且**确保相机安装着尼康原厂镜头或未安装镜头，严禁安装着副厂镜头或转接环进行升级**。进入「设定菜单 → 固件版本 → 更新」。新版本号仍为 3.80。若没有「更新」项、相机提示不兼容，或确认画面显示的目标版本并非 3.80，请停止更新。
 5. 确认开始更新后，保持供电并保留存储卡在机内，直至相机明确提示完成。按屏幕指示关机、取卡并重启。 [尼康原厂固件更新参考](https://downloadcenter.nikonimglib.com/zh-cn/download/fw/558.html)
 6. 重启后，检查电池百分比等功能是否正常。部分功能需在菜单中开启。
 7. 若正常使用时出现黑屏、死机或无法开机，可在固件写入结束后尝试移除电池和存储卡，再装回电池并无卡开机。读不到 `Z7APP.BIN` 时，加载器设计为走原厂功能路径，机身内的加载器仍会保留。
 
-v2.1 加载器`EG161080.BIN`（ABI 5）及卡上模块`Z7APP.BIN`的参考 SHA-256：
+v2.1 加载器 `EG161080.BIN`（ABI 5）及卡上模块 `Z7APP.BIN` 的参考 SHA-256：
 
 | 文件 | SHA-256 |
 | --- | --- |
@@ -87,14 +89,14 @@ z7-extensions build --source /path/to/Z_7_0380.bin \
 
 #### 打包 Windows 免安装工具
 
-准备上面的 Windows 构建环境。将 `$loaderSha256` 设为本次构建的 `build.json` 中的 `sha256`。打包器从原厂固件构建加载器，核对指定的散列后，将加载器补丁与校验信息写入 EXE。用户运行 EXE 时自行提供原厂固件。
+准备上面的 Windows 构建环境。打包器从原厂固件构建加载器，默认核对 v2.1 的参考 SHA-256，然后将加载器补丁与校验信息写入 EXE。用户运行 EXE 时自行提供原厂固件。
 
 ```powershell
 .\.private\venv-windows\Scripts\python.exe -m pip install 'PyInstaller==6.22.3'
-.\.private\venv-windows\Scripts\python.exe tools/package_windows.py --source 'C:\path\to\Z_7_0380.bin' --expected-sha256 $loaderSha256
+.\.private\venv-windows\Scripts\python.exe tools/package_windows.py --source 'C:\path\to\Z_7_0380.bin'
 ```
 
-默认输出为 `.private/dist/abi5/Z7_FirmwarePatch_ABI5.exe`。可传入 `--llvm-bin` 指定 LLVM 的路径，用 `--output` 指定新目录。
+默认输出为 `.private/dist/abi5/Z7_FirmwarePatch_V2.1.exe`。可传入 `--llvm-bin` 指定 LLVM 的路径，用 `--output` 指定新目录。给本地构建打包时，可用 `--expected-sha256` 传入该构建的 `build.json` 中的加载器 `sha256`。
 
 ## 卡与激活
 

@@ -70,6 +70,7 @@ try {
     Invoke-Checked $python (@('-m', 'z7_extensions', 'build', '--source', $SourceFirmware,
                               '--output', $BuildDirectory) + $buildOptions)
     $report = Get-Content -LiteralPath (Join-Path $BuildDirectory 'build.json') -Raw | ConvertFrom-Json
+    if ($report.abi -ne 5) { throw "V2.1 requires ABI 5, got ABI $($report.abi)." }
     $hashes = @{
         'EG161080.BIN' = $report.sha256
         'loader.main.bin' = $report.main_payload_sha256
@@ -79,7 +80,7 @@ try {
         $actual = (Get-FileHash -LiteralPath (Join-Path $BuildDirectory $name) -Algorithm SHA256).Hash
         if ($actual -ne $hashes[$name]) { throw "$name did not match build.json." }
     }
-    Write-Host "Verified loader and card module in $BuildDirectory"
+    Write-Host "Verified V2.1 (ABI 5) loader, MAIN image and card module in $BuildDirectory"
 } finally {
     Pop-Location
 }

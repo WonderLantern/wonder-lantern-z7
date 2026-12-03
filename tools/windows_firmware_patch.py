@@ -1,4 +1,4 @@
-"""Standalone Windows front end for the Z7 ABI 5 loader."""
+"""Standalone Windows front end for the Z7 V2.1 (ABI 5) loader."""
 
 import binascii
 import hashlib
@@ -15,8 +15,8 @@ from z7_extensions.container import Z7_CONTAINER_SIZE
 from windows_loader_delta import apply_delta
 
 
-VERSION = "ABI 5"
-TITLE = f"Nikon Z7 C3.80 侧载加载器 {VERSION}"
+VERSION = "V2.1"
+TITLE = f"Nikon Z7 C3.80 侧载加载器 {VERSION} (ABI 5)"
 NIKON_URL = "https://downloadcenter.nikonimglib.com/zh-cn/download/fw/558.html"
 PROJECT_URL = "https://github.com/WonderLantern/wonder-lantern-z7"
 WARNING = (
