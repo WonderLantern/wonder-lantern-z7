@@ -1,4 +1,4 @@
-/* Z7 C 3.80 shooting-monitor virtual horizon. Native GUI coordinates are 720x480. */
+/* Z7 C 3.80 virtual horizon on the photo LCD and EVF GUI surfaces. */
 #include <stdint.h>
 
 #define NATIVE(type, address) ((type)(uintptr_t)((address) | 1u))
@@ -6,6 +6,7 @@
 #define OUTPUT (*(volatile const uint8_t *)0xa18237c6u)
 #define DISP (*(volatile const uint8_t *)0xa201d65au)
 #define CONTROLLER (*(volatile const uint32_t *)0xa18293e8u)
+#define MOVIE (*(volatile const uint32_t *)0xa24e1e00u)
 #define SIZE NATIVE(const uint16_t *(*)(unsigned), 0x103fa36au)
 #define SYNC NATIVE(void (*)(void), 0x103fa746u)
 #define FLUSH_DRAW_QUEUE NATIVE(void (*)(void), 0x1042eb0eu)
@@ -19,21 +20,40 @@ enum { HORIZON_ONLY = 5 };
 
 enum { Q16 = 65536 };
 
-static int supported(void)
-{
-    if (MODE != 1 || OUTPUT != 0)
-        return 0;
-    const uint16_t *size = SIZE(0);
-    return size && size[0] == 720 && size[1] == 480;
-}
-
 #define LCD_BUFFER (*(volatile const uint32_t *)0xa1821374u)
 #define CPU_BUFFER NATIVE(uint32_t *(*)(uint32_t), 0x101e3ddeu)
 
-enum { WIDTH = 720, HEIGHT = 480, CENTER_X = WIDTH / 2, CENTER_Y = HEIGHT / 2,
+enum { WIDTH = 720, HEIGHT = 480, EVF_WIDTH = 1280, EVF_HEIGHT = 960,
+       CENTER_X = WIDTH / 2, CENTER_Y = HEIGHT / 2,
        Q12 = 4096, ROLL_HALF_LENGTH = 4156, PITCH_INNER = 18, PITCH_OUTER = 44,
        MASK_LEFT = 300, MASK_TOP = 180, MASK_RIGHT = 420, MASK_BOTTOM = 300,
        PITCH_MAX_DEGREES = 30, PITCH_MAX_OFFSET = 58 };
+
+static uint32_t *canvas(uint32_t handle)
+{
+    uint32_t *pixels = handle ? CPU_BUFFER(handle) : 0;
+    return (uintptr_t)pixels & 3 ? 0 : pixels;
+}
+
+#ifndef Z7_BATTERY_ONLY
+struct Surface {
+    uint32_t *pixels;
+    int width, height;
+    int x_offset, y_offset;
+    int erased;
+};
+
+static int horizon_target(void)
+{
+    unsigned output = OUTPUT;
+    if (output > 2 || output == 1 || MODE != output + 1 || (output == 2 && MOVIE))
+        return -1;
+    /* The built-in LCD and EVF share the primary surface. Mode 2 uses the
+       separate 960x540 external-output surface and native publisher 1. */
+    const uint16_t *size = SIZE(0);
+    unsigned width = output ? EVF_WIDTH : WIDTH, height = output ? EVF_HEIGHT : HEIGHT;
+    return size && size[0] == width && size[1] == height ? (int)output : -1;
+}
 
 /* Reference shooting palette entries 1, 3, 40, 50 and 56. One unit in
    an alpha or color channel identifies the pixels owned by this overlay. */
@@ -43,31 +63,29 @@ static const uint32_t reference_ink = 0x992b2b2au;
 static const uint32_t level_ink = 0xfe00ff00u;
 static const uint32_t white_ink = 0xfeffffffu;
 
+static int level_pixel(uint32_t color)
+{
+    return color == shadow_ink || color == guide_ink || color == reference_ink ||
+           color == level_ink || color == white_ink;
+}
+
 struct Point {
     int x;
     int y;
 };
-
-static uint32_t *canvas(void)
-{
-    uint32_t handle = LCD_BUFFER;
-    uint32_t *pixels = handle ? CPU_BUFFER(handle) : 0;
-    return (uintptr_t)pixels & 3 ? 0 : pixels;
-}
 
 static int magnitude(int value)
 {
     return value < 0 ? -value : value;
 }
 
-static int erase_level(uint32_t *pixels)
+static int erase_level(uint32_t *pixels, int count)
 {
     /* The previous overlay on this canvas supplies the visibility latch. */
     int was_visible = 0;
-    for (int i = 0; i < WIDTH * HEIGHT; ++i) {
+    for (int i = 0; i < count; ++i) {
         uint32_t color = pixels[i];
-        if (color == shadow_ink || color == guide_ink || color == reference_ink ||
-            color == level_ink || color == white_ink) {
+        if (level_pixel(color)) {
             pixels[i] = 0;
             was_visible = 1;
         }
@@ -75,29 +93,36 @@ static int erase_level(uint32_t *pixels)
     return was_visible;
 }
 
-static void mark_pixel(uint32_t *pixels, unsigned x, unsigned y, uint32_t color)
+static void mark_pixel(struct Surface *surface, int x, int y, uint32_t color)
 {
-    if (x < WIDTH && y < HEIGHT) {
-        uint32_t *pixel = pixels + y * WIDTH + x;
-        if (!(*pixel >> 24))
+    x += surface->x_offset;
+    y += surface->y_offset;
+    if ((unsigned)x < (unsigned)surface->width && (unsigned)y < (unsigned)surface->height) {
+        uint32_t *pixel = surface->pixels + y * surface->width + x;
+        if (!color) {
+            if (level_pixel(*pixel)) {
+                *pixel = 0;
+                surface->erased = 1;
+            }
+        } else if (!(*pixel >> 24))
             *pixel = color;
     }
 }
 
-static void draw_reference(uint32_t *pixels)
+static void draw_reference(struct Surface *surface, uint32_t ink)
 {
     /* Subtract the native 120x120 clear rectangle from the two fixed strokes. */
     for (unsigned y = 239; y < 241; ++y) {
         for (unsigned x = 258; x < MASK_LEFT; ++x)
-            mark_pixel(pixels, x, y, reference_ink);
+            mark_pixel(surface, x, y, ink);
         for (unsigned x = MASK_RIGHT; x < 462; ++x)
-            mark_pixel(pixels, x, y, reference_ink);
+            mark_pixel(surface, x, y, ink);
     }
     for (unsigned x = 359; x < 361; ++x) {
         for (unsigned y = 138; y < MASK_TOP; ++y)
-            mark_pixel(pixels, x, y, reference_ink);
+            mark_pixel(surface, x, y, ink);
         for (unsigned y = MASK_BOTTOM; y < 342; ++y)
-            mark_pixel(pixels, x, y, reference_ink);
+            mark_pixel(surface, x, y, ink);
     }
 }
 
@@ -161,7 +186,7 @@ static struct Point rotate_point(int x, int shift, int cosine, int sine)
                           CENTER_Y + ((x * sine + shift * cosine + bias) >> 12)};
 }
 
-static void draw_line(uint32_t *pixels, struct Point p, struct Point q, int width,
+static void draw_line(struct Surface *surface, struct Point p, struct Point q, int width,
                       uint32_t color, int mask_center)
 {
     int dx = q.x - p.x, dy = q.y - p.y;
@@ -172,11 +197,12 @@ static void draw_line(uint32_t *pixels, struct Point p, struct Point q, int widt
     int b = horizontal ? p.y : p.x;
     int first = major > 0 ? a : a + major;
     int last = major > 0 ? a + major : a;
-    int extent = horizontal ? WIDTH : HEIGHT;
-    if (first < 0)
-        first = 0;
-    if (last >= extent)
-        last = extent - 1;
+    int axis_offset = horizontal ? surface->x_offset : surface->y_offset;
+    int extent = horizontal ? surface->width : surface->height;
+    if (first < -axis_offset)
+        first = -axis_offset;
+    if (last >= extent - axis_offset)
+        last = extent - axis_offset - 1;
 
     int length_squared = dx * dx + dy * dy;
     int64_t stroke_squared = (int64_t)width * width * length_squared;
@@ -192,50 +218,100 @@ static void draw_line(uint32_t *pixels, struct Point p, struct Point q, int widt
             int normal = rel_x * dy - rel_y * dx;
             if (along >= 0 && along <= 2 * length_squared &&
                 (int64_t)normal * normal <= stroke_squared)
-                mark_pixel(pixels, x, y, color);
+                mark_pixel(surface, x, y, color);
         }
     }
 }
 
-static void draw_pitch(uint32_t *pixels, int shift, int extension, int cosine, int sine,
+static void draw_pitch(struct Surface *surface, int shift, int extension, int cosine, int sine,
                        int width, uint32_t color)
 {
     int inner = PITCH_INNER + extension, outer = PITCH_OUTER + extension;
-    draw_line(pixels, rotate_point(outer, shift, cosine, sine),
+    draw_line(surface, rotate_point(outer, shift, cosine, sine),
               rotate_point(inner, shift, cosine, sine), width, color, 0);
-    draw_line(pixels, rotate_point(-outer, shift, cosine, sine),
+    draw_line(surface, rotate_point(-outer, shift, cosine, sine),
               rotate_point(-inner, shift, cosine, sine), width, color, 0);
 }
 
-static void draw_level(uint32_t *pixels, int roll, int pitch)
+static void draw_level(struct Surface *surface, int roll, int pitch, int erase)
 {
     int sine = sine_q12(roll);
     int cosine = sine_q12((roll + 90) % 360);
     int shift = pitch_offset(pitch);
-    uint32_t roll_color = roll % 90 == 0 ? level_ink : white_ink;
-    uint32_t pitch_color = pitch % 90 == 0 ? level_ink : white_ink;
+    uint32_t roll_color = erase ? 0 : (roll % 90 == 0 ? level_ink : white_ink);
+    uint32_t pitch_color = erase ? 0 : (pitch % 90 == 0 ? level_ink : white_ink);
+    uint32_t shadow = erase ? 0 : shadow_ink;
     struct Point start = rotate_point(-ROLL_HALF_LENGTH, 0, cosine, sine);
     struct Point end = rotate_point(ROLL_HALF_LENGTH, 0, cosine, sine);
 
     /* Paint the foreground first; the existing camera HUD always has priority. */
-    draw_pitch(pixels, shift, 0, cosine, sine, 2, pitch_color);
-    draw_pitch(pixels, shift, 1, cosine, sine, 4, shadow_ink);
-    draw_pitch(pixels, 0, 0, cosine, sine, 2, guide_ink);
-    draw_line(pixels, start, end, 2, roll_color, 1);
-    draw_line(pixels, start, end, 4, shadow_ink, 1);
-    draw_reference(pixels);
+    draw_pitch(surface, shift, 0, cosine, sine, 2, pitch_color);
+    draw_pitch(surface, shift, 1, cosine, sine, 4, shadow);
+    draw_pitch(surface, 0, 0, cosine, sine, 2, erase ? 0 : guide_ink);
+    draw_line(surface, start, end, 2, roll_color, 1);
+    draw_line(surface, start, end, 4, shadow, 1);
+    draw_reference(surface, erase ? 0 : reference_ink);
+}
+
+struct LevelHistory {
+    uint32_t *pixels;
+    int16_t roll, pitch;
+};
+
+static volatile struct LevelHistory *level_history(uint32_t *pixels, int target)
+{
+#ifdef Z7_EVF_HISTORY
+    if (target == 2) {
+        volatile struct LevelHistory *history = (volatile struct LevelHistory *)Z7_EVF_HISTORY;
+        volatile struct LevelHistory *slot = history;
+        for (unsigned index = 0; index < 4; ++index) {
+            if (history[index].pixels == pixels)
+                return &history[index];
+            if (!history[index].pixels || history[index].pitch < 0)
+                slot = &history[index];
+        }
+        return slot;
+    }
+#else
+    (void)pixels;
+    (void)target;
+#endif
+    return 0;
+}
+
+static int clear_surface(struct Surface *surface, volatile struct LevelHistory *history)
+{
+    if (!history)
+        return erase_level(surface->pixels, surface->width * surface->height);
+    if (history->pixels != surface->pixels) {
+        if (history->pixels)
+            surface->erased = erase_level(surface->pixels, surface->width * surface->height);
+        history->pixels = surface->pixels;
+    } else if (history->pitch >= 0) {
+        draw_level(surface, history->roll, history->pitch, 1);
+    }
+    history->pitch = -1;
+    return surface->erased;
+}
+
+static struct Surface level_surface(uint32_t *pixels, int target)
+{
+    int width = target ? EVF_WIDTH : WIDTH, height = target ? EVF_HEIGHT : HEIGHT;
+    return (struct Surface){pixels, width, height, (width - WIDTH) / 2, (height - HEIGHT) / 2, 0};
 }
 
 __attribute__((section(".text.clear")))
 int clear_horizon(void)
 {
-    if (!supported())
+    int target = horizon_target();
+    if (target < 0)
         return 0;
     SYNC();
-    uint32_t *pixels = canvas();
+    uint32_t *pixels = canvas(LCD_BUFFER);
     if (!pixels)
         return 0;
-    erase_level(pixels);
+    struct Surface surface = level_surface(pixels, target);
+    clear_surface(&surface, level_history(pixels, target));
     PUBLISH(0);
     return 1;
 }
@@ -243,9 +319,17 @@ int clear_horizon(void)
 __attribute__((section(".text.paint")))
 int paint_horizon(uint32_t widget)
 {
-    unsigned page = DISP;
-    if (widget != CONTROLLER || (page != 3 && page != HORIZON_ONLY) || !supported())
+    uint32_t controller = CONTROLLER;
+    if (OUTPUT == 0 && widget != controller)
         return 0;
+    int target = horizon_target();
+    if (target < 0)
+        return 0;
+    unsigned page = DISP;
+    if (page != 3 && page != HORIZON_ONLY) {
+        DIRTY(controller, 0);
+        return 1;
+    }
 
     int32_t angles[3];
     READ_POSE(angles);
@@ -253,20 +337,32 @@ int paint_horizon(uint32_t widget)
     int32_t roll = angles[0];
     int roll_valid = roll >= -360 * Q16 && roll <= 360 * Q16 && roll != -1;
     SYNC();
-    uint32_t *pixels = canvas();
+    if (MODE != (unsigned)target + 1 || OUTPUT != (unsigned)target || DISP != page)
+        return 1;
+    uint32_t *pixels = canvas(LCD_BUFFER);
     if (!pixels)
         return 0;
-    int was_visible = erase_level(pixels);
+    struct Surface surface = level_surface(pixels, target);
+    volatile struct LevelHistory *history = level_history(pixels, target);
+    int was_visible = clear_surface(&surface, history);
     if (roll_valid && pitch >= 0) {
         int folded = distance_from_axis(pitch, 180 * Q16);
-        if (folded < 55 * Q16 || (was_visible && folded <= 60 * Q16))
-            draw_level(pixels, rounded_degrees(roll), rounded_degrees(pitch));
+        if (folded < 55 * Q16 || (was_visible && folded <= 60 * Q16)) {
+            int roll_degrees = rounded_degrees(roll), pitch_degrees = rounded_degrees(pitch);
+            draw_level(&surface, roll_degrees, pitch_degrees, 0);
+            if (history) {
+                history->roll = roll_degrees;
+                history->pitch = pitch_degrees;
+            }
+        }
     }
     PUBLISH(0);
-    DIRTY(widget, 0);
+    DIRTY(controller, 0);
     return 1;
 }
+#endif
 
+#ifndef Z7_HORIZON_ONLY
 /* BatteryCheckService returns the same 56-byte report used by Battery info. */
 static int battery_percent(void)
 {
@@ -592,7 +688,7 @@ int paint_battery(const uint32_t *image)
     const uint16_t *size = SIZE(0);
     if (!size || size[0] != WIDTH || size[1] != HEIGHT)
         return 0;
-    uint32_t *pixels = canvas();
+    uint32_t *pixels = canvas(LCD_BUFFER);
     if (!pixels)
         return 0;
     if (pass != 0x000000ffu) {
@@ -603,3 +699,4 @@ int paint_battery(const uint32_t *image)
     }
     return 1;
 }
+#endif

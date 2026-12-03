@@ -1,7 +1,5 @@
 """The Z7 d12 lens focal-length preference."""
 
-import struct
-
 from .. import preferences
 from ..assembly import constant, invoke
 from .grid_z7 import tail
@@ -23,7 +21,7 @@ LABELS = {
 
 
 def install_page(plan):
-    from .iso_double_click_menu_z7 import _assemble, _events, _words
+    from .iso_double_click_menu_z7 import _assemble, _events, _three_row_geometry, _words
 
     im = plan.image
     obj = list(im.words(0xA1836F8C, 11))
@@ -66,13 +64,9 @@ def install_page(plan):
             0x239: (0x239, handler | 1, 0, 0x3A1),
             0x25F: (0x25F, handler | 1, 0, 0x3A1),
         }))
-    bounds = (110, 214, 318)
-    rectangles = [plan.alloc(b"".join(struct.pack("<4h", left, y + top, right, y + bottom)
-                                      for y in bounds))
-                  for left, top, right, bottom in ((72, 0, 702, 48), (150, 4, 690, 44), (690, 0, 696, 48))]
     title = list(im.words(meta[2], 12))
     title[0] = TITLE
-    meta[1:6] = [plan.alloc(_words(3, *rectangles)), plan.alloc(_words(*title)),
+    meta[1:6] = [_three_row_geometry(plan), plan.alloc(_words(*title)),
                  plan.alloc(b"".join(controls)), plan.alloc(_words(*dispatch)), 0x30003]
     callbacks[0] = enter | 1
     obj[0], obj[4], obj[10] = PAGE << 16 | 2, plan.alloc(_words(*callbacks)), plan.alloc(_words(*meta))

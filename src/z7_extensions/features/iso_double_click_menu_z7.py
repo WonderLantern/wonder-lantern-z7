@@ -20,6 +20,8 @@ CONTROLS_BADGE_STYLE = 0x22
 PAGE_POINTER = STATE + 16
 AF_PAGE, AF_CONTROL, AF_LABEL, AF_BADGE = 0x1C63, 0x7A48, 0x7A4B, 0x76F
 AF_CONTROLS = (0x7A49, 0x7A4A)
+AF_CENTER_CONTROL = 0x7A5D
+AF_MODE_LABEL, AF_CENTER_LABEL = 0x7A5E, 0x7A5F
 
 
 def _words(*words):
@@ -96,9 +98,18 @@ def install_labels(plan, labels):
     """)
 
 
+def _three_row_geometry(plan):
+    rectangles = [
+        plan.alloc(b"".join(struct.pack("<4h", left, y + top, right, y + bottom)
+                            for y in (110, 214, 318)))
+        for left, top, right, bottom in ((72, 0, 702, 48), (150, 4, 690, 44), (690, 0, 696, 48))
+    ]
+    return plan.alloc(_words(3, *rectangles))
+
+
 def _install_page(plan, *, page=PAGE, label_id=LABEL, controls_ids=(ON_CONTROL, OFF_CONTROL),
                   preference=PREFERENCE, on_marker=ON_MARKER, pointer=PAGE_POINTER,
-                  clear_gesture=True, defer_getter=False, alternate=None):
+                  clear_gesture=True, defer_getter=False, alternate=None, choices=None):
     im = plan.image
     obj = list(im.words(0xA1836F8C, 11))
     meta = list(im.words(obj[10], 7))
@@ -108,11 +119,19 @@ def _install_page(plan, *, page=PAGE, label_id=LABEL, controls_ids=(ON_CONTROL, 
         raise ValueError("Unexpected original On/Off page")
 
     preference = preferences.address(plan, preference)
+    if choices is None:
+        choices = ((0x232, "on", on_marker), (0x233, "off", 0))
+    selected_control = f"movw r4,#{controls_ids[-1]};"
+    for index, (control, (_, _, marker)) in enumerate(zip(controls_ids[:-1], choices[:-1])):
+        selected_control += f"""
+            movw r1,#{marker}; cmp r0,r1; bne next_choice_{index};
+            movw r4,#{control}; b selected;
+            next_choice_{index}:
+        """
     enter = _assemble(plan, f"""
         push {{r4-r6,lr}}; mov r5,r0;
-        {constant('r0', preference)} ldrh r0,[r0]; movw r1,#{on_marker};
-        movw r4,#{controls_ids[1]}; cmp r0,r1; bne selected;
-        movw r4,#{controls_ids[0]};
+        {constant('r0', preference)} ldrh r0,[r0];
+        {selected_control}
         selected:
         {invoke(0x10405F00)} cmp r0,#1; beq mark;
         mov r0,r5; mov r1,r4; {invoke(0x10402BC2)}
@@ -120,13 +139,13 @@ def _install_page(plan, *, page=PAGE, label_id=LABEL, controls_ids=(ON_CONTROL, 
         pop.w {{r4-r6,lr}}; {tail(0x10404CD8)}
     """)
     controls, dispatch, handlers = [], [], {}
-    for index, original in enumerate(im.words(meta[4], 2)):
-        label, name, marker = ((0x232, "on", on_marker), (0x233, "off", 0))[index]
-        control = controls_ids[index]
-        row = list(im.words(meta[3] + 28 * index, 7))
-        if row[0] != label or row[6] != 0x1901 + index:
+    templates = im.words(meta[4], 2)
+    for control, (label, name, marker) in zip(controls_ids, choices):
+        stock_row = int(name == "off")
+        row = list(im.words(meta[3] + 28 * stock_row, 7))
+        if row[0] != 0x232 + stock_row or row[6] != 0x1901 + stock_row:
             raise ValueError("Unexpected native On/Off row")
-        row[1:3] = [0xFFFF, label_id]
+        row[:3] = [label, 0xFFFF, label_id]
         row[6] = control
         controls.append(_words(*row))
         handler = _assemble(plan, f"""
@@ -137,7 +156,7 @@ def _install_page(plan, *, page=PAGE, label_id=LABEL, controls_ids=(ON_CONTROL, 
             unchanged: bx lr;
         """)
         handlers[name] = hex(handler)
-        dispatch.append(_events(plan, original, 17, {
+        dispatch.append(_events(plan, templates[stock_row], 17, {
             0x239: (0x239, handler | 1, 0, 0x3A1),
             0x25F: (0x25F, handler | 1, 0, 0x3A1),
         }))
@@ -149,6 +168,9 @@ def _install_page(plan, *, page=PAGE, label_id=LABEL, controls_ids=(ON_CONTROL, 
     meta[2] = plan.alloc(_words(*title))
     meta[3] = plan.alloc(b"".join(controls))
     meta[4] = plan.alloc(_words(*dispatch))
+    if len(choices) == 3:
+        meta[1] = _three_row_geometry(plan)
+        meta[5] = 0x30003
     callbacks[0] = enter | 1
     obj[0] = page << 16 | 2
     obj[4] = plan.alloc(_words(*callbacks))
@@ -198,27 +220,31 @@ def _install_page(plan, *, page=PAGE, label_id=LABEL, controls_ids=(ON_CONTROL, 
     return info | dict(page_getter=hex(getter))
 
 
-def _install_list_rendering(plan, callbacks, *, iso, af_on, focal, joystick):
-    from . import focal_length_menu_z7 as d12, menu_joystick_z7 as joy
+def _install_list_rendering(plan, callbacks, *, iso, af_on, focal, joystick, wide_area):
+    from . import focal_length_menu_z7 as d12, menu_joystick_z7 as joy, wide_area_af_z7 as wide
+    af_status_marker = None if hasattr(plan, "card_preferences") else af.ON_MARKER
 
     # The native list renderer leaves custom number widgets on resource 0.
     # Give each added row its original number bitmap and category palette.
     def number(control, resource, style, skip, missing):
+        draw = (f"mov r7,r0; movw r1,#{resource}; {invoke(0x103FB344)} "
+                f"movs r0,#{style}; str r0,[r7,#0x38];" if resource else
+                f"movs r1,#0; {invoke(0x103FB30A)}")
         return f"""
         mov r0,r4; movw r1,#{control}; {invoke(0x10402B96)}
         cmp r0,#0; blt {skip}; mov r5,r0;
         ldr r0,[r4,#36]; mov r1,r5; movs r2,#3; {invoke(0x103FCF5C)}
-        cbz r0,{missing}; mov r7,r0; movw r1,#{resource}; {invoke(0x103FB344)}
-        movs r0,#{style}; str r0,[r7,#0x38];
+        cbz r0,{missing}; {draw}
         """
 
-    def row(control, badge, preference, marker, skip, show_value):
+    def row(control, badge, preference, marker, skip, show_value, style=CONTROLS_BADGE_STYLE):
+        status = ("cmp r1,#0; mov.w r1,#0xd1; it ne; movne r1,#0xd7;" if marker is None else
+                  f"movw r2,#{marker}; cmp r1,r2; mov.w r1,#0xd1; it eq; moveq r1,#0xd2;")
         return f"""
-        {number(control, badge, CONTROLS_BADGE_STYLE, skip, show_value)}
+        {number(control, badge, style, skip, show_value)}
         {show_value}:
         ldr r0,[r4,#36]; mov r1,r5; movs r2,#0; {invoke(0x103FCF5C)}
-        {constant('r1', preference)} ldrh r1,[r1]; movw r2,#{marker};
-        cmp r1,r2; mov.w r1,#0xd1; it eq; moveq r1,#0xd2;
+        {constant('r1', preference)} ldrh r1,[r1]; {status}
         {invoke(0x103FB344)}
         """
 
@@ -226,9 +252,11 @@ def _install_list_rendering(plan, callbacks, *, iso, af_on, focal, joystick):
     after_shortcuts = 'joystick_row' if joystick else after_joystick
     render = _assemble(plan, f"""
         push {{r4-r8,lr}}; mov r4,r0; {invoke(0x104ECF14)} mov r6,r0;
+        {row(wide.CONTROL, wide.BADGE, preferences.address(plan, wide.PREFERENCE), wide.ON_MARKER, 'iso_row', 'wide_value', wide.GROUP_STYLE) if wide_area else ''}
+        iso_row:
         {row(CONTROL, F8_BADGE, preferences.address(plan, PREFERENCE), ON_MARKER, 'next_row' if af_on else after_shortcuts, 'iso_value') if iso else ''}
         next_row:
-        {row(AF_CONTROL, AF_BADGE, preferences.address(plan, af.PREFERENCE), af.ON_MARKER, after_shortcuts, 'af_value') if af_on else ''}
+        {row(AF_CONTROL, AF_BADGE, preferences.address(plan, af.PREFERENCE), af_status_marker, after_shortcuts, 'af_value') if af_on else ''}
         joystick_row:
         {row(joy.CONTROL, joy.BADGE, preferences.address(plan, joy.PREFERENCE), joy.ON_MARKER, after_joystick, 'joystick_value') if joystick else ''}
         focal_row:
@@ -267,9 +295,10 @@ def _install_page_resolver(plan, pages):
 
 
 def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, additional_labels=None):
-    from . import focal_length_menu_z7 as d12, menu_joystick_z7 as joy
+    from . import focal_length_menu_z7 as d12, menu_joystick_z7 as joy, wide_area_af_z7 as wide
 
     im = plan.image
+    wide_area = wide.PREFERENCE in getattr(plan, "card_preferences", {})
     meta_address = 0xA18719E8
     meta = list(im.words(meta_address, 7))
     obj = im.words(0xA18367FC, 11)
@@ -295,6 +324,13 @@ def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, ad
             (index + 1, page, label, control, flags)
             for index, page, label, control, flags in settings
         ]
+    if wide_area:
+        if (rows[wide.ROW - 1][6], rows[wide.ROW][6]) != (0x19C1, 0x18B7):
+            raise ValueError("Unexpected a13 or b1 control")
+        settings = [(wide.ROW, wide.PAGE, wide.TITLE, wide.CONTROL, 0x1805)] + [
+            (index + 1, page, label, control, flags)
+            for index, page, label, control, flags in settings
+        ]
     for index, page, label_id, control, flags in settings:
         value = d12.DASHES if control == d12.CONTROL else 0
         rows.insert(index, (label_id, 0xFFFF, label_id, 1, flags, value, control))
@@ -309,7 +345,7 @@ def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, ad
     rows_addr = plan.alloc(b"".join(_words(*row) for row in rows))
     events_addr = plan.alloc(_words(*dispatch))
     plan.edit(meta_address + 12, _words(rows_addr, events_addr, meta[5] + len(settings)),
-              "Insert f8 after Reverse indicators", _words(meta[3], meta[4], meta[5]))
+              "Insert extension rows in Custom Settings", _words(meta[3], meta[4], meta[5]))
 
     # Group 6 in the lookup table is the f Controls category.
     group_table = 0x10658F00
@@ -322,6 +358,8 @@ def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, ad
         original += _words(joy.CONTROL << 16 | joy.CONTROL, 6, joy.BADGE, CONTROLS_BADGE_STYLE)
     if focal:
         original += _words(d12.CONTROL << 16 | 0xFFFF, 4, d12.BADGE, d12.GROUP_STYLE)
+    if wide_area:
+        original += _words(wide.CONTROL << 16 | 0xFFFF, wide.GROUP, wide.BADGE, wide.GROUP_STYLE)
     groups = plan.alloc(original)
     for site in (0x104ECB0C, 0x104F7954):
         plan.edit(site, _words(groups), "Classify f8 with f Controls", _words(group_table))
@@ -332,30 +370,43 @@ def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, ad
               bytes.fromhex("3429"))
     plan.edit(0x104F7614, bytes((group_count, 0x29)), "Resolve native shortcut numbers in the group table",
               bytes.fromhex("3429"))
-    if iso or af_on or focal or joystick:
-        _install_list_rendering(plan, obj[4], iso=iso, af_on=af_on, focal=focal, joystick=joystick)
+    if iso or af_on or focal or joystick or wide_area:
+        _install_list_rendering(plan, obj[4], iso=iso, af_on=af_on, focal=focal,
+                                joystick=joystick, wide_area=wide_area)
     labels = {LABEL: (0x291, "ISO button double-click", "连按ISO按钮切换ISO AUTO")} if iso else {}
     if af_on:
         labels[AF_LABEL] = (0x291, "Use AF-C with AF-ON", "AF-ON对焦使用AF-C")
+        if hasattr(plan, "card_preferences"):
+            labels[AF_LABEL] = (0x291, "Custom AF-ON function", "自定义AF-ON功能")
+            labels[AF_MODE_LABEL] = (0x232, "Switch AF-S to AF-C", "AF-S切换为AF-C")
+            labels[AF_CENTER_LABEL] = (0x232, "Switch to center-point AF", "切换为中央单点对焦")
     if joystick:
         labels[joy.TITLE] = joy.LABEL
     labels.update(additional_labels or {})
     if focal:
         labels.update(d12.LABELS)
+    if wide_area:
+        labels[wide.TITLE] = wide.LABEL
     label = install_labels(plan, labels)
     common = dict(parent_page=PARENT_PAGE, default="off", label_lookup=hex(label),
                   journal_record=None if hasattr(plan, "card_save") else 55, journal_schema_records=89, save_request=hex(preferences.save_target(plan)))
     alternate = None
     pages = []
-    shared_resolver = focal or joystick
+    shared_resolver = focal or joystick or wide_area
     if af_on:
+        controls_ids, choices = AF_CONTROLS, None
+        if hasattr(plan, "card_preferences"):
+            controls_ids = (AF_CONTROLS[0], AF_CENTER_CONTROL, AF_CONTROLS[1])
+            choices = ((AF_MODE_LABEL, "on", af.ON_MARKER),
+                       (AF_CENTER_LABEL, "center", af.CENTER_MARKER), (0x233, "off", 0))
         info, alternate = _install_page(
-            plan, page=AF_PAGE, label_id=AF_LABEL, controls_ids=AF_CONTROLS,
+            plan, page=AF_PAGE, label_id=AF_LABEL, controls_ids=controls_ids, choices=choices,
             preference=af.PREFERENCE, on_marker=af.ON_MARKER, pointer=af.PAGE_POINTER,
             clear_gesture=False, defer_getter=True,
         )
         plan.features["af_on_af_c"]["menu"] = common | info | dict(
-            row=ROW + 1 + int(focal), control=AF_CONTROL, preference=hex(preferences.address(plan, af.PREFERENCE)),
+            row=ROW + 1 + int(focal) + int(wide_area), control=AF_CONTROL,
+            preference=hex(preferences.address(plan, af.PREFERENCE)),
             on_marker=hex(af.ON_MARKER),
         )
         pages.append((AF_PAGE, af.PAGE_POINTER, alternate))
@@ -365,7 +416,8 @@ def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, ad
             info, template = info
             pages.append((PAGE, PAGE_POINTER, template))
         plan.features["iso_double_click"]["menu"] = common | info | dict(
-            row=ROW + int(focal), control=CONTROL, preference=hex(preferences.address(plan, PREFERENCE)), on_marker=hex(ON_MARKER),
+            row=ROW + int(focal) + int(wide_area), control=CONTROL,
+            preference=hex(preferences.address(plan, PREFERENCE)), on_marker=hex(ON_MARKER),
         )
     if joystick:
         info, template = _install_page(
@@ -374,16 +426,28 @@ def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, ad
             clear_gesture=False, defer_getter=True,
         )
         plan.features["menu_joystick"]["menu"] = common | info | dict(
-            row=ROW + int(iso) + int(af_on) + int(focal), control=joy.CONTROL,
+            row=ROW + int(iso) + int(af_on) + int(focal) + int(wide_area), control=joy.CONTROL,
             preference=hex(preferences.address(plan, joy.PREFERENCE)), on_marker=hex(joy.ON_MARKER),
         )
         pages.append((joy.PAGE, joy.PAGE_POINTER, template))
     if focal:
         info, template = d12.install_page(plan)
         pages.insert(0, (d12.PAGE, d12.PAGE_POINTER, template))
-        plan.features["focal_length"]["menu"] = info | dict(label_lookup=hex(label))
+        plan.features["focal_length"]["menu"] = info | dict(row=d12.ROW + int(wide_area),
+                                                            label_lookup=hex(label))
+    if wide_area:
+        info, template = _install_page(
+            plan, page=wide.PAGE, label_id=wide.TITLE, controls_ids=wide.CONTROLS,
+            preference=wide.PREFERENCE, on_marker=wide.ON_MARKER, pointer=wide.PAGE_POINTER,
+            clear_gesture=False, defer_getter=True,
+        )
+        pages.insert(0, (wide.PAGE, wide.PAGE_POINTER, template))
+        plan.features["wide_area_af"] = dict(menu=common | info | dict(
+            row=wide.ROW, control=wide.CONTROL, preference=hex(preferences.address(plan, wide.PREFERENCE)),
+            on_marker=hex(wide.ON_MARKER),
+        ))
     if shared_resolver:
         resolver = _install_page_resolver(plan, pages)
-        for feature in ("focal_length", "iso_double_click", "af_on_af_c", "menu_joystick"):
-            if feature in plan.features:
+        for feature in ("focal_length", "iso_double_click", "af_on_af_c", "menu_joystick", "wide_area_af"):
+            if "menu" in plan.features.get(feature, {}):
                 plan.features[feature]["menu"]["page_getter"] = hex(resolver)

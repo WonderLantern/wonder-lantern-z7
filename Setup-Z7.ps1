@@ -24,7 +24,7 @@ if ((Get-FileHash -LiteralPath $SourceFirmware -Algorithm SHA256).Hash -ne $stoc
 }
 if (-not $BuildDirectory) {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
-    $BuildDirectory = Join-Path $PSScriptRoot ".private/builds/v2.0-$stamp"
+    $BuildDirectory = Join-Path $PSScriptRoot ".private/builds/abi5-$stamp"
 }
 $BuildDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDirectory)
 if (Test-Path -LiteralPath $BuildDirectory) { throw 'Choose a new BuildDirectory.' }

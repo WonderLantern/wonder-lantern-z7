@@ -10,6 +10,7 @@ import sys
 
 from . import card_loader, card_plan
 from .features.display_type_a_z7 import build as compose
+from .features import wide_area_af_z7
 
 
 def build_artifacts(source, llvm_bin=None, *, action="build"):
@@ -18,8 +19,8 @@ def build_artifacts(source, llvm_bin=None, *, action="build"):
     if not clang or not lld:
         raise ValueError("Install Clang and LLD, or specify --llvm-bin")
     plan, features = compose(source, llvm_bin, af_on_af_c=True, focal_length=True,
-                             playback_joystick=True, plan_class=card_plan.CardPlan)
-    hooks, native_data, state_size = card_plan.layout(plan)
+                             playback_joystick=True, plan_class=card_plan.CardPlan, resident_horizon=True)
+    hooks, native_data, state_size = card_plan.layout(plan, wide_area_af_z7.install(plan, clang, lld))
     contract = card_plan.loader_contract(hooks, native_data, state_size)
     report = {
         "abi": card_plan.ABI,
@@ -33,7 +34,7 @@ def build_artifacts(source, llvm_bin=None, *, action="build"):
         app = card_plan.package(plan, hooks, native_data, state_size, contract, clang, lld)
         report.update(card_sha256=hashlib.sha256(app).hexdigest(), card_bytes=len(app))
     if action != "module":
-        eg, loader_report = card_loader.build_loader(plan.source, hooks, contract, clang, lld)
+        eg, loader_report = card_loader.build_loader(plan.source, hooks, contract, clang, lld, resident=plan.resident)
         report.update(loader_report, features=features)
     return eg, app, report
 

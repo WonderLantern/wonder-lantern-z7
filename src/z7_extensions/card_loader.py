@@ -6,8 +6,8 @@ import struct
 import subprocess
 import tempfile
 
-from .assembly import assemble, constant as c, invoke as call, jump
-from .card_plan import ABI, HEADER, MAX_FILE, MODULE, relocate
+from .assembly import assemble, branch_w, constant as c, invoke as call, jump
+from .card_plan import ABI, HEADER, MAX_FILE, MODULE, WORKSPACE, relocate
 from .features import grid_z7
 from .features.grid_z7 import tail
 from .plan import Plan
@@ -21,6 +21,7 @@ PATH, CLEAR, SUCCESS = 0x102D8562, 0x10170A80, 0x04390080
 EVENT_MAP, STOCK_CALLBACK = 0x112E7CFC, 0x10404F88
 AUTO_SITE, CLOCK = 0x10430256, 0x101F50CC
 AUTO_ATTEMPTS, AUTO_INTERVAL = 8, 500
+SHORT_VENEERS, SHORT_VENEER_COUNT = 0x1002D840, 6
 
 
 def verifier_code(address, clang, lld):
@@ -50,8 +51,8 @@ SECTIONS {{
         return binary.read_bytes()
 
 
-def build_loader(stock, hooks, contract_data, clang, lld):
-    plan = Plan(stock)
+def build_loader(stock, hooks, contract_data, clang, lld, *, resident=None):
+    plan = Plan(stock) if resident is None else resident
     image = plan.image
     if (image.read(STATE, 4) != bytes(4)
             or image.read(STOCK_CALLBACK, 2) != bytes.fromhex("7047")
@@ -59,7 +60,7 @@ def build_loader(stock, hooks, contract_data, clang, lld):
         raise ValueError("Unexpected stock state or d9 activation event table")
 
     state = STATE
-    auto_state = (MODULE + MAX_FILE + 1 + 63) & ~63
+    auto_state = WORKSPACE
     heap_end = auto_state + 64
     verifier = plan.alloc(verifier_code(plan.address, clang, lld))
     contract = plan.alloc(contract_data)
@@ -73,7 +74,9 @@ def build_loader(stock, hooks, contract_data, clang, lld):
 
     initialize = add("initialize", f"""
         {c('r1', state)} movs r0,#{READY}; str r0,[r1];
-        {c('r1', auto_state)} movs r0,#0; str r0,[r1]; str r0,[r1,#4];
+        {c('r1', auto_state)} movs r0,#0; str r0,[r1]; str r0,[r1,#4]; str r0,[r1,#8];
+        str r0,[r1,#16]; str r0,[r1,#20]; str r0,[r1,#24]; str r0,[r1,#28];
+        str r0,[r1,#32]; str r0,[r1,#36]; str r0,[r1,#40]; str r0,[r1,#44];
         {c('r1', grid_z7.CURSOR)} {c('r0', heap_end)} str r0,[r1];
         {c('r0', MODULE)} pop.w {{r4,lr}}; {tail(0x101E3BB8)}
     """)
@@ -141,28 +144,43 @@ def build_loader(stock, hooks, contract_data, clang, lld):
             raise ValueError("Unexpected native navigation event")
         plan.edit(entry + 4, struct.pack("<I", activate | 1), "Try card module before entering d9")
 
+    veneers_used = 0
     for slot, hook in enumerate(hooks):
-        if hook.pointer:
+        if hook.fallback:
+            stock_code = tail(hook.fallback)
+        elif hook.pointer:
             stock_code = tail(struct.unpack("<I", hook.stock)[0])
         else:
             stock_code = relocate(image, hook.site, hook.stock)
         auto_prefix = f"push.w {{r12,lr}}; {call(auto)} pop.w {{r12,lr}};" if hook.site == AUTO_SITE else ""
+        preference = (f"{c('r2', hook.enabled_by)} ldr r3,[r2]; cmp r3,#1; bne original;"
+                      if hook.enabled_by else "")
         target = add(f"dispatch_{hook.site:08x}", f"""
             {auto_prefix}
             sub sp,#12; str r2,[sp]; str r3,[sp,#4]; mrs r3,apsr; str r3,[sp,#8];
             {c('r2', state)} ldr r2,[r2]; cmp r2,#{ACTIVE}; bne original;
-            dmb ish; isb; {c('r2', MODULE)} ldr r3,[r2,#{HEADER + 4 * slot}];
+            dmb ish; isb; {preference}
+            {c('r2', MODULE)} ldr r3,[r2,#{HEADER + 4 * slot}];
             add r3,r3,r2; orr r3,r3,#1;
             ldr r2,[sp,#8]; msr APSR_nzcvq,r2; str r3,[sp,#8]; pop {{r2,r3,pc}};
             original: ldr r3,[sp,#8]; msr APSR_nzcvq,r3; pop {{r2,r3}}; add sp,#4;
             {stock_code}
         """)
-        replacement = (struct.pack("<I", target | 1) if hook.pointer
-                       else jump(hook.site, target, len(hook.stock)))
+        if hook.pointer:
+            replacement = struct.pack("<I", target | 1)
+        elif len(hook.stock) == 4:
+            if veneers_used == SHORT_VENEER_COUNT:
+                raise ValueError("No room for a short card dispatch veneer")
+            veneer = SHORT_VENEERS + 8 * veneers_used
+            veneers_used += 1
+            plan.edit(veneer, jump(veneer, target), "Short card dispatch veneer", bytes(8))
+            replacement = branch_w(hook.site, veneer)
+        else:
+            replacement = jump(hook.site, target, len(hook.stock))
         plan.edit(hook.site, replacement, "Dispatch to validated card module", hook.stock)
 
     eg, report = plan.finish()
-    report.update(preset="z7-card-abi4-experimental", main_payload_sha256=hashlib.sha256(eg[:-2]).hexdigest(),
+    report.update(preset=f"z7-card-abi{ABI}-experimental", main_payload_sha256=hashlib.sha256(eg[:-2]).hexdigest(),
                   loader_functions=functions, module_base=hex(MODULE), verifier=hex(verifier),
                   contract_address=hex(contract), state_address=hex(state),
                   auto_load=dict(site=hex(AUTO_SITE), retry_ram=hex(auto_state),

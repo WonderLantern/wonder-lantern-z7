@@ -1,4 +1,4 @@
-"""Package the V2.0 loader generator as a Windows x64 executable."""
+"""Package the ABI 5 loader generator as a Windows x64 executable."""
 
 import argparse
 from importlib.metadata import distribution
@@ -17,17 +17,17 @@ from z7_extensions.container import extract_eg
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "Z7_FirmwarePatch_V2.0"
-RELEASE_SHA256 = "a85db4615eb5c460d495b5612eeb39ae1b4511e410a91b8bd6b2c2a80f361606"
+NAME = "Z7_FirmwarePatch_ABI5"
+LOADER_SHA256 = "144d20516734ad4d72317e443d0de8d2972d494ffdf2414c6b852f718e100740"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--llvm-bin", type=Path, help="Directory containing Clang and LLD")
-    parser.add_argument("--expected-sha256", default=RELEASE_SHA256,
+    parser.add_argument("--expected-sha256", default=LOADER_SHA256,
                         help="Expected loader fingerprint for this build")
-    parser.add_argument("--output", type=Path, default=ROOT / ".private/dist/v2.0")
+    parser.add_argument("--output", type=Path, default=ROOT / ".private/dist/abi5")
     args = parser.parse_args()
     if sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"} or sys.maxsize <= 2**32:
         parser.error("Packaging requires x64 Python on Windows")

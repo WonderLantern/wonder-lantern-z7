@@ -17,6 +17,7 @@ from . import af_on_af_c_z7, focal_length_menu_z7, focal_length_z7, grid_z7, iso
 from . import menu_joystick_z7
 from .grid_z7 import tail
 from .iso_double_click_menu_z7 import install_labels, install_menu
+from . import wide_area_af_z7
 
 FOUR_GRID_MAIN_SHA256 = "574932a48ee213989b8ef57e63b38df2d208ab5d7a40624bbc4fde90dda22498"
 HORIZON_SITES = (
@@ -25,14 +26,29 @@ HORIZON_SITES = (
 )
 
 
-def _compile_renderer(address, clang, lld):
+RENDER_ENTRIES = {
+    "all": ("paint_horizon", "clear_horizon", "paint_battery"),
+    "horizon": ("paint_horizon", "clear_horizon"),
+    "battery": ("paint_battery",),
+}
+FOCAL_MASK_SITE = 0x102F2700
+FOCAL_MASK_WINDOW = bytes.fromhex("92f88a21dcb1032c")
+
+
+def _compile_renderer(address, clang, lld, component):
+    symbols = RENDER_ENTRIES[component]
+    entries = " ".join(f"LONG({symbol} & ~1);" for symbol in symbols)
+    defines = [] if component == "all" else [f"-DZ7_{component.upper()}_ONLY"]
+    if component == "horizon":
+        from ..card_plan import EVF_HORIZON_HISTORY
+        defines.append(f"-DZ7_EVF_HISTORY={EVF_HORIZON_HISTORY:#x}")
     with tempfile.TemporaryDirectory(prefix="z7-type-a-") as directory:
         work = Path(directory)
         layout, obj, image = (work / name for name in ("horizon.ld", "horizon.o", "horizon.bin"))
-        layout.write_text(f"""ENTRY(paint_horizon)
+        layout.write_text(f"""ENTRY({symbols[0]})
 SECTIONS {{
  . = {address:#x};
- .entries : {{ LONG(paint_horizon & ~1); LONG(clear_horizon & ~1); LONG(paint_battery & ~1); }}
+ .entries : {{ {entries} }}
  .text : {{ *(.text.paint) . = ALIGN(4); *(.text.clear) . = ALIGN(4); *(.text.battery) *(.text*) }}
  .rodata : {{ *(.rodata*) }}
  /DISCARD/ : {{ *(.ARM.exidx*) *(.ARM.extab*) *(.comment*) *(.ARM.attributes*) }}
@@ -40,28 +56,29 @@ SECTIONS {{
 """, encoding="ascii")
         subprocess.run([clang, "--target=arm-none-eabi", "-mcpu=cortex-a15", "-mthumb",
                         "-mfloat-abi=soft", "-Os", "-ffreestanding", "-fno-builtin",
-                        "-Wall", "-Wextra", "-Werror", "-c",
+                        "-Wall", "-Wextra", "-Werror", *defines, "-c",
                         Path(__file__).with_suffix(".c"), "-o", obj], check=True)
         subprocess.run([lld, "-T", layout, "--oformat=binary", obj, "-o", image], check=True)
         return image.read_bytes()
 
 
-def llvm_renderer(llvm_bin=None):
+def llvm_renderer(llvm_bin=None, *, component="all"):
     """Return a renderer builder that links at the address chosen by the patch plan."""
     clang, lld = (shutil.which(name, path=str(llvm_bin) if llvm_bin is not None else None)
                   for name in ("clang", "ld.lld"))
     if not clang or not lld:
         raise ValueError("Install Clang and LLD, or supply their bin directory")
-    return partial(_compile_renderer, clang=clang, lld=lld)
+    return partial(_compile_renderer, clang=clang, lld=lld, component=component)
 
 
-def _append_renderer(plan, renderer_for_address):
+def _append_renderer(plan, renderer_for_address, entry_count=3):
     address = plan.address
     binary = renderer_for_address(address)
-    if len(binary) < 12:
+    header_size = entry_count * 4
+    if len(binary) < header_size:
         raise ValueError("Incomplete monitor renderer")
-    entries = struct.unpack_from("<3I", binary)
-    if not all(address + 12 <= entry < address + len(binary) and entry % 4 == 0 for entry in entries):
+    entries = struct.unpack_from(f"<{entry_count}I", binary)
+    if not all(address + header_size <= entry < address + len(binary) and entry % 4 == 0 for entry in entries):
         raise ValueError("Unexpected monitor renderer entry offsets")
     plan.alloc(binary)
     return entries
@@ -131,7 +148,8 @@ def _histogram(plan):
     masks = spec["masks_expected"]
     plan.edit(spec["histogram"] + 4, struct.pack("<9I", *(mask | mask << 1 for mask in masks)),
               "Histogram visibility on both DISP pages", struct.pack("<9I", *masks))
-    rect, baseline, bounds = 0xA18273DE, 0x102F1670, (475, 269, 675, 370)
+    rect, baseline = liveview_dual.MONITOR_RECT, 0x102F1670
+    bounds = liveview_dual.STOCK_MONITOR_BOUNDS
     if (plan.image.read(rect, 8) != struct.pack("<4h", *bounds)
             or plan.image.read(baseline, 12) != bytes.fromhex("bdf80a00adf806101044401a")):
         raise ValueError("Unexpected native histogram geometry or bar drawing")
@@ -139,15 +157,69 @@ def _histogram(plan):
                                       rect=hex(rect), baseline_site=hex(baseline))
 
 
-def _horizon_page(plan, focal_length=False):
+def _focal_mask():
+    # This caller has already saved r4-r8 and lr. Only override the display mask
+    # for a focal element owned by the card module's update path.
+    return f"""
+        cmp r0,#{focal_length_z7.WIDGET_ID}; bne stock_mask;
+        {constant('r12', focal_length_z7.STATE)} ldr r12,[r12];
+        cmp r12,#0; ble stock_mask;
+        movs r0,#0; pop.w {{r4-r8,pc}};
+        stock_mask:
+    """
+
+
+def _photo_disp(plan):
+    from ..card_plan import PHOTO_DISP_SELECTED
+
+    # Native display masks are 1 for the monitor, 2 for the external path,
+    # and 4 for the viewfinder. Use the monitor's photo property on both.
+    _install(plan, 0x103673CA, bytes.fromhex("97f0d9fd0128f9d042f61674"),
+             "Share photo DISP selection between LCD and EVF", f"""
+        {invoke(0x103FEF80)} cmp r0,#1; beq common;
+        cmp r0,#4; beq common;
+        movw r0,#0x2f16; pop {{r4,pc}};
+        common: movw r0,#0x2f15; pop {{r4,pc}};
+    """)
+    photo_page = 0xA24F6BCC
+    if plan.image.words(0x114D7B3C, 3) != (7, 4, photo_page):
+        raise ValueError("Unexpected native photo DISP property")
+    _install(plan, 0x101D53AE, bytes.fromhex("aaa140f2e0129af79dbd"),
+             "Start on detailed photo DISP and map the LCD-only info page", f"""
+        movw r1,#0x2f15; cmp r0,r1; bne stock;
+        {constant('r1', 0xA24E1E00)} ldr r1,[r1]; cbnz r1,stock;
+        {constant('r1', 0xA181C764)} ldr r2,[r1];
+        cmp r2,#1; beq photo; cmp r2,#4; bne stock;
+        photo: {constant('r1', PHOTO_DISP_SELECTED)} ldr r3,[r1]; cbz r3,default_page;
+        {constant('r1', photo_page)} ldr r0,[r1];
+        cmp r2,#4; bne done; cmp r0,#4; it eq; moveq r0,#0;
+        done: bx lr;
+        default_page: movs r0,#0; bx lr;
+        stock: {constant('r1', 0x101D5658)} movw r2,#0x1e0; {tail(0x1016FEF2)}
+    """)
+    _install(plan, 0x103673DE, bytes.fromhex("10b5354c84f88a01fff7e1ff"),
+             "Remember the first photo DISP key selection in this session", f"""
+        push {{r4,lr}};
+        {constant('r4', 0xA201D4D0)} strb.w r0,[r4,#0x18a];
+        {invoke(0x103673AC)} movw r1,#0x2f15; cmp r0,r1; bne write_page;
+        {constant('r2', PHOTO_DISP_SELECTED)} movs r1,#1; str r1,[r2];
+        write_page: {tail(0x103673EA)}
+    """)
+
+
+def _horizon_page(plan, focal_length=False, *, defer_focal=False):
+    focal_fallback = None
     address, expected = 0x1037062A, bytes.fromhex("90f88a01083d2c5c022c")
     ops = _instructions(plan, address, expected)
-    _install(plan, address, expected, "Insert LCD horizon-only DISP state", f"""
+    _install(plan, address, expected, "Insert horizon-only DISP state", f"""
         {_replay(plan, ops[:2])}
         cmp r0,#5; beq info;
         {_replay(plan, ops[2:3])} cmp r0,#3; bne next;
-        {constant('r2', 0xA18237C6)} ldrb r2,[r2]; cbnz r2,next;
-        {constant('r2', 0xA18293E4)} ldrb r2,[r2]; cmp r2,#1; bne next;
+        {constant('r2', 0xA18237C6)} ldrb r2,[r2]; cbz r2,display;
+        cmp r2,#2; bne next;
+        {constant('r1', 0xA24E1E00)} ldr r1,[r1]; cmp r1,#0; movw r1,#0x138d; bne next;
+        display: {constant('r1', 0xA18293E4)} ldrb r1,[r1]; adds r2,#1; cmp r1,r2;
+        movw r1,#0x138d; bne next;
         movs r4,#5; b next;
         info: movs r4,#4;
         next: {_replay(plan, ops[3:])} {tail(address + len(expected))}
@@ -157,7 +229,7 @@ def _horizon_page(plan, focal_length=False):
     readers = (
         (0x102F289C, "1a4890f88a0140b1", 2, 0x102F28B6),
         (0x102F2994, "e84890f88a0160b1", 2, 0x102F29B6),
-        (0x102F2700, "92f88a21dcb1032c", 1, 0x102F273E),
+        (FOCAL_MASK_SITE, FOCAL_MASK_WINDOW.hex(), 1, 0x102F273E),
         (0x102F28EE, "90f88a01012b0ad0012a", 1, 0x102F290C),
         (0x102F2940, "90f88a0158b10128", 1, 0x102F295E),
         (0x102F5AC8, "90f88a11032973d1", 1, 0x102F5BB8),
@@ -174,24 +246,18 @@ def _horizon_page(plan, focal_length=False):
         load = ops[prefix - 1]
         register = load.reg_name(load.operands[0].reg)
         name = "Use horizon visibility mask on DISP 5" if prefix == 2 else "Reuse native horizon widgets on DISP 5"
-        focal_mask = ""
-        if address == 0x102F2700 and focal_length:
-            # This function has already pushed r4-r8 and lr. Override only
-            # the display mask for a focal element owned by our update path.
-            focal_mask = f"""
-                cmp r0,#{focal_length_z7.WIDGET_ID}; bne stock_mask;
-                {constant('r12', focal_length_z7.STATE)} ldr r12,[r12];
-                cmp r12,#0; ble stock_mask;
-                movs r0,#0; pop.w {{r4-r8,pc}};
-                stock_mask:
-            """
-        _install(plan, address, expected, name, f"""
+        focal_mask = _focal_mask() if address == FOCAL_MASK_SITE and focal_length else ""
+        code = f"""
             {focal_mask}
             {_replay(plan, ops[:prefix])} cmp {register},#5; it eq; moveq {register},#3;
             {_replay(plan, ops[prefix:], (alternate, 'alternate'))}
             {tail(address + len(expected))}
             alternate: {tail(alternate)}
-        """)
+        """
+        if address == FOCAL_MASK_SITE and defer_focal:
+            focal_fallback = plan.alloc(assemble(code, plan.address, 512))
+        else:
+            _install(plan, address, expected, name, code)
 
     address, expected = 0x1036913C, bytes.fromhex("032923d110bb0c20")
     ops = _instructions(plan, address, expected)
@@ -201,10 +267,10 @@ def _horizon_page(plan, focal_length=False):
         is_horizon: {_replay(plan, ops[2:], (skip, 'skip'))} {tail(address + len(expected))}
         skip: {tail(skip)}
     """)
+    return focal_fallback
 
 
-def _horizon(plan, renderer_for_address, focal_length=False):
-    *entries, battery = _append_renderer(plan, renderer_for_address)
+def _horizon(plan, entries, focal_length=False, *, defer_focal=False):
     for (address, window, name), entry in zip(HORIZON_SITES, entries, strict=True):
         expected = bytes.fromhex(window)
         ops = _instructions(plan, address, expected)
@@ -220,16 +286,16 @@ def _horizon(plan, renderer_for_address, focal_length=False):
             original: pop.w {{r0-r5,r12,lr}}; {stock}
             {tail(address + len(expected))}
         """)
-    _horizon_page(plan, focal_length)
-    plan.features["horizon"] = dict(style="Type A", output="shooting LCD 720x480",
-                                    paint=hex(entries[0]), clear=hex(entries[1]),
-                                    display_states=[3, 5], roll_degrees=360, cycle=[0, 1, 2, 3, 5, 4],
+    focal_fallback = _horizon_page(plan, focal_length, defer_focal=defer_focal)
+    plan.features["horizon"] = dict(style="Type A", output="shooting LCD 720x480 and photo EVF 1280x960",
+                                    paint=hex(entries[0]), clear=hex(entries[1]), display_states=[3, 5],
+                                    roll_degrees=360, cycle=[0, 1, 2, 3, 5, 4], evf_cycle=[0, 1, 2, 3, 5],
                                     reference_rectangles=[[258, 239, 462, 241], [359, 138, 361, 342]],
                                     center_clear_rectangle=[300, 180, 420, 300],
                                     centered_pitch_endpoints=[[-44, -18], [18, 44]],
                                     roll_half_length=4156, stroke_widths=[2, 4],
                                     pitch_max_shift=[30, 58], pitch_visibility_limits=[55, 60])
-    _battery(plan, battery)
+    return focal_fallback
 
 
 def _battery(plan, renderer):
@@ -248,11 +314,14 @@ def _battery(plan, renderer):
 
 
 def build(container, llvm_bin=None, *, renderer_for_address=None, iso_double_click=False, af_on_af_c=False,
-          focal_length=False, menu_joystick=False, playback_joystick=False, plan_class=Plan):
+          focal_length=False, menu_joystick=False, playback_joystick=False, plan_class=Plan,
+          resident_horizon=False):
     if hashlib.sha256(container).hexdigest() != Z7_CONTAINER_SHA256:
         raise ValueError("Requires the exact original Nikon Z7 C 3.80 update file")
+    if resident_horizon and (plan_class is Plan or renderer_for_address is not None):
+        raise ValueError("Resident horizon requires independently linked MAIN and card renderers")
     if renderer_for_address is None:
-        renderer_for_address = llvm_renderer(llvm_bin)
+        renderer_for_address = llvm_renderer(llvm_bin, component="battery" if resident_horizon else "all")
     stock = extract_eg(container)
     menu_joystick = menu_joystick or playback_joystick
     grid, _ = grid_z7.build(stock, native_choice=True, four_grids=True)
@@ -262,13 +331,38 @@ def build(container, llvm_bin=None, *, renderer_for_address=None, iso_double_cli
     class DisplayPlan(plan_class):
         def finish(self):
             _histogram(self)
-            _horizon(self, renderer_for_address, focal_length)
+            if resident_horizon:
+                self.resident = Plan(stock)
+                renderer = llvm_renderer(llvm_bin, component="horizon")
+                entries = _append_renderer(self.resident, renderer, entry_count=2)
+                fallback = _horizon(self.resident, entries, defer_focal=focal_length)
+                _photo_disp(self.resident)
+                liveview_dual.install_monitor_layout(self.resident)
+                self.resident.features["horizon"]["storage"] = "MAIN"
+                self.features.update(self.resident.features)
+                self.features["histogram"].update(
+                    lcd_bounds=list(liveview_dual.MONITOR_BOUNDS),
+                    lcd_style="Z8-inspired compact luminance",
+                    lcd_renderer_site=hex(liveview_dual.ACTIVE_DRAW_SITE),
+                    lcd_guide_count=3,
+                )
+                if fallback is not None:
+                    self.resident_fallbacks[FOCAL_MASK_SITE] = fallback
+                    code = _focal_mask() + tail(fallback)
+                    _install(self, FOCAL_MASK_SITE, FOCAL_MASK_WINDOW, "Card focal length visibility", code)
+                battery, = _append_renderer(self, renderer_for_address, entry_count=1)
+            else:
+                *entries, battery = _append_renderer(self, renderer_for_address)
+                _horizon(self, entries, focal_length)
+            _battery(self, battery)
             state_end = focal_length_menu_z7.PAGE_POINTER + 4 if focal_length else 0
             if focal_length:
                 focal_length_z7.install(self)
             if menu_joystick:
                 menu_joystick_z7.install(self, playback=playback_joystick)
                 state_end = menu_joystick_z7.PAGE_POINTER + 4
+            if wide_area_af_z7.PREFERENCE in getattr(self, "card_preferences", {}):
+                state_end = wide_area_af_z7.PAGE_POINTER + 4
             if iso_double_click or af_on_af_c:
                 iso_double_click_z7.install(self, af_on=af_on_af_c,
                                            additional_labels=grid_z7.GRID_LABELS, state_end=state_end,

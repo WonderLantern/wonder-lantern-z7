@@ -9,10 +9,11 @@ from pathlib import Path
 import zlib
 
 from capstone import Cs, CS_ARCH_ARM, CS_GRP_JUMP, CS_MODE_THUMB
-from capstone.arm import ARM_OP_MEM, ARM_REG_PC, ARM_INS_BL, ARM_INS_BLX
+from capstone.arm import ARM_OP_MEM, ARM_REG_PC, ARM_INS_BL, ARM_INS_BLX, ARM_INS_LDR
 
 from .assembly import assemble, constant, invoke
 from .features import af_on_af_c_z7, focal_length_menu_z7, grid_native_z7, iso_double_click_z7, menu_joystick_z7
+from .features import wide_area_af_z7
 from .features.grid_z7 import tail
 from .plan import Plan
 
@@ -20,11 +21,14 @@ MODULE = 0xA9700000
 HEADER = 64
 SLOTS = 64
 CODE_OFFSET = HEADER + 4 * SLOTS
-ABI = 4
+ABI = 5
 DIGEST_SIZE = 32
 SETTINGS_NAME = "Z7MENU.DAT"
 SETTINGS_MAGIC = 0x3143375A
 MAX_FILE = HEADER + 32768 + DIGEST_SIZE
+WORKSPACE = (MODULE + MAX_FILE + 64) & ~63
+PHOTO_DISP_SELECTED = WORKSPACE + 8
+EVF_HORIZON_HISTORY = WORKSPACE + 16
 
 
 @dataclass(frozen=True)
@@ -33,6 +37,8 @@ class Hook:
     stock: bytes
     target: int
     pointer: bool = False
+    enabled_by: int = 0
+    fallback: int = 0
 
 
 def relocate(image, site, data, *, literals=None, instructions=None):
@@ -52,7 +58,7 @@ def relocate(image, site, data, *, literals=None, instructions=None):
         body.append(labels[address] + ":")
         if address in instructions:
             body.append(instructions[address])
-        elif (op.mnemonic == "ldr" and op.operands[1].type == ARM_OP_MEM
+        elif (op.id == ARM_INS_LDR and op.operands[1].type == ARM_OP_MEM
               and op.operands[1].mem.base == ARM_REG_PC):
             location = ((address + 4) & ~3) + op.operands[1].mem.disp
             value = literals[location] if location in literals else image.words(location, 1)[0]
@@ -116,11 +122,13 @@ SECTIONS {{
 class CardPlan(Plan):
     def __init__(self, source, platform):
         super().__init__(source, platform)
-        settings = self.alloc(bytes(9 * 4))
+        settings = self.alloc(bytes(10 * 4))
         native = (grid_native_z7.RAW, focal_length_menu_z7.PREFERENCE, iso_double_click_z7.PREFERENCE,
                   af_on_af_c_z7.PREFERENCE, menu_joystick_z7.PREFERENCE)
         self.card_preferences = {address: settings + index * 4 for index, address in enumerate(native)}
+        self.card_preferences[wide_area_af_z7.PREFERENCE] = settings + 9 * 4
         self.card_save = self.alloc(bytes(8))
+        self.resident_fallbacks = {}
 
     @property
     def address(self):
@@ -147,10 +155,10 @@ RAM_EDITS = (0xA1827408, 0xA1836FB4, 0xA18719F4)
 ZERO_FILL_LENGTH = 0x100340B8
 
 
-def layout(plan):
+def layout(plan, extra_hooks=()):
     stock = plan.image
     scatter, runtime, length, _ = plan.platform.SCATTER
-    hooks, ram, group = [], {}, {}
+    hooks, ram, group = list(extra_hooks), {}, {}
     state_size = None
     for edit in plan.edits:
         site = edit.offset + plan.platform.BASE
@@ -165,7 +173,8 @@ def layout(plan):
             hooks.append(Hook(site, before, int.from_bytes(after, "little") & ~1, pointer=True))
         elif after.startswith(bytes.fromhex("dff8")):
             offset = 4 if site % 4 == 0 else 6
-            hooks.append(Hook(site, before, struct.unpack_from("<I", after, offset)[0] & ~1))
+            target = struct.unpack_from("<I", after, offset)[0] & ~1
+            hooks.append(Hook(site, before, target, fallback=plan.resident_fallbacks.get(site, 0)))
         else:
             raise ValueError(f"Unclassified feature edit at {site:#x}: {edit.name}")
     if set(group) != set(GROUP_LITERALS + GROUP_COUNTS) or set(ram) != set(RAM_EDITS):
@@ -211,7 +220,8 @@ def loader_contract(hooks, ram, state_size):
         raise ValueError("Unexpected number of card dispatch slots")
     fields = [
         struct.pack("<II", ABI, state_size),
-        *(struct.pack("<III", hook.site, len(hook.stock), hook.pointer) + hook.stock for hook in hooks),
+        *(struct.pack("<5I", hook.site, len(hook.stock), hook.pointer, hook.enabled_by, hook.fallback) + hook.stock
+          for hook in hooks),
         *(struct.pack("<II", address, len(before)) + before for address, (before, _) in sorted(ram.items())),
     ]
     return hashlib.sha256(b"".join(fields)).digest() + struct.pack("<I", len(hooks))
