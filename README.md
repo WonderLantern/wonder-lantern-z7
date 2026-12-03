@@ -1,5 +1,7 @@
 # Wonder Lantern Z7
 
+[English](https://github.com/WonderLantern/wonder-lantern-z7/blob/main/README.en.md)
+
 本仓库是面向 **尼康 Z7 一代 C 3.80 固件** 的独立研究分支。用户自行提供原厂 `Z_7_0380.bin`。构建得到机身固件 `EG161080.BIN`、卡模块 `Z7APP.BIN` 和设置记录 `Z7MENU.DAT`。Type A 电子水平仪和紧凑直方图布局编入机身，其余功能由卡模块提供。 [实现与验证](docs/SIDELOADING.md)
 
 另外也可以尝试项目 https://github.com/tylermcm/nikon-z7-extensions

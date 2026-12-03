@@ -1,5 +1,7 @@
 # Wonder Lantern Z7
 
+[简体中文](https://github.com/WonderLantern/wonder-lantern-z7/blob/main/README.md)
+
 This independent research fork targets the **original Nikon Z7 running C 3.80**. Supply the original `Z_7_0380.bin`. The build produces the camera firmware `EG161080.BIN`, card module `Z7APP.BIN`, and settings file `Z7MENU.DAT`. The firmware includes the Type A virtual horizon and compact histogram layout. The card module adds wide-area AF detection, AF-ON shortcuts, and the combined histogram and horizon display. [Implementation and validation](docs/SIDELOADING.md)
 
 Another project for this camera is also available. [Nikon Z7 Extensions](https://github.com/tylermcm/nikon-z7-extensions)
