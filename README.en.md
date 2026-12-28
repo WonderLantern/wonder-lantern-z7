@@ -10,17 +10,16 @@ Another project for this camera is also available. [Nikon Z7 Extensions](https:/
 
 ## v2.1.7-alpha (ABI 7)
 
-This version corresponds to build `card-abi7-af-afc-fixed`. Use `EG161080.BIN` and `Z7APP.BIN` from the same build. Extension settings are stored in `Z7CONFIG.DAT` at the root of the memory card.
-
-The SHA-256 of the camera firmware `EG161080.BIN` is `4b7161157af3b61d686cfcfc83556fb7764da149febec13bcb7aa3b65f026052`.
+This version corresponds to build `card-abi7-af-afc-fixed`. Use `EG161080.BIN` and `Z7APP.BIN` from the same build. This version stores extension settings in `Z7CONFIG.DAT` at the root of the memory card. Earlier versions used `Z7MENU.DAT`. The SHA-256 of the camera firmware `EG161080.BIN` is `4b7161157af3b61d686cfcfc83556fb7764da149febec13bcb7aa3b65f026052`.
 
 New features
 
 - **h WonderLantern settings** brings the extension settings together in one menu. Project Notice shows the loader ABI and the card module version.
-- **h4 f2 optimization** lets you swap the main and sub-command dials and assign OK or AF candidate cycling. When you assign OK to the center of the sub-selector in f2, you can still use its four directions to navigate menus.
+- **h4 f2 optimization** lets you swap the main and sub-command dials and assign OK or AF candidate cycling. The standalone joystick navigation option has been removed. To use the joystick for menu navigation, go to f2 and set **Sub-selector center** to **OK** and **Sub-selector** to **Same as multi selector**.
 - **h7 C1/C2** adds two resizable wide-area AF presets for still photography. Switch presets from the i menu or hold a control assigned to Focus mode/AF-area mode and turn the command dial.
 - **h8 New AF detection models** adds enhanced face and eye detection and bird detection to photo a4. These use `people_twostage` from [Z7II Extensions PR #70](https://github.com/JKWTCN/z7ii-extensions/pull/70) and `bird_twostage` from v0.45.0, respectively.
 - **h10 Red night mode** turns the rear LCD red, and **h11 Starlight view** brightens shadows in still photo live view. Both default to Off and can be used together.
+- **Plain-text settings.** If a setting causes the camera to freeze, you can edit `Z7CONFIG.DAT` with a text editor.
 
 Features still in progress
 
@@ -80,7 +79,31 @@ Reference SHA-256 hashes for the v2.1 loader `EG161080.BIN` (ABI 5) and card mod
 
 ### Linux and WSL
 
-Install Python 3.10+, Clang, and LLD. Use Python 3.12+ when building QEMU as well. Run these commands from the repository root.
+#### v2.1.7-alpha (ABI 7)
+
+Run the command from the root of the parent workspace containing `wonder-lantern-z7/`. Place the original `Z_7_0380.bin` there. The command uses the workspace's existing Conda environment at `.linux-build/nikon`. It requires Python 3.12, Clang, LLD, Git, NumPy, Pillow, Unicorn, and the project's Python dependencies.
+
+The build also requires these local files and source trees.
+
+- `scripts/`, `wonder-lantern-z30/`, and `work/z7-type-a-public/z7-firmware-extensions/src/` provide the photo AF and font tools.
+- The Git history in `repos/z7ii-extensions/` must include the PR #70 merge commit `46a6929`. The build extracts the models and weights from that commit.
+- `work/z8-c312-type-a/modules/eg2070_031200.bi.payload.bin` supplies the Z8 C 3.12 focus area size table.
+- `C1-C2-ref/ref1.jpg` and `C1-C2-ref/ref2.jpg` supply the icons for resizing the focus area. The build checks the SHA-256 of both original images.
+
+Choose a directory that does not yet exist for `--output`. Use a new name for each build.
+
+```bash
+PYTHONPATH=wonder-lantern-z7/src bash scripts/with_nikon_env.sh python -m z7_extensions build \
+  --source Z_7_0380.bin --llvm-bin .linux-build/nikon/bin \
+  --photo-subject-af --release-version v2.1.7-alpha \
+  --output wonder-lantern-z7/.private/build/card-abi7-alpha
+```
+
+The output directory contains the matching `EG161080.BIN` and `Z7APP.BIN`, the initial `Z7CONFIG.DAT`, `loader.main.bin` for QEMU, license files, and `build.json`. Verify the camera firmware against `sha256` and the card module against `card_sha256` in the manifest. [ABI 7 build and validation](docs/SIDELOADING.md#abi-7-照片对象侦测与-c1c2)
+
+#### v2.1 (ABI 5)
+
+Run these commands from the root of the `wonder-lantern-z7/` repository. Install Python 3.10+, Clang, and LLD. Use Python 3.12+ when building QEMU as well.
 
 ```bash
 python -m pip install .

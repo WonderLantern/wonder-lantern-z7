@@ -10,17 +10,16 @@
 
 ## v2.1.7-alpha（ABI 7）
 
-本版对应构建 `card-abi7-af-afc-fixed`。请配套使用同次构建的 `EG161080.BIN` 和 `Z7APP.BIN`，扩展设置保存在卡根目录的 `Z7CONFIG.DAT`。
-
-机身固件 `EG161080.BIN` 的 SHA-256 为 `4b7161157af3b61d686cfcfc83556fb7764da149febec13bcb7aa3b65f026052`。
+本版对应构建 `card-abi7-af-afc-fixed`。请配套使用同次构建的 `EG161080.BIN` 和 `Z7APP.BIN`，扩展设置保存在卡根目录的 `Z7CONFIG.DAT`（注意与先前版本不同）。机身固件 `EG161080.BIN` 的 SHA-256 为 `4b7161157af3b61d686cfcfc83556fb7764da149febec13bcb7aa3b65f026052`。
 
 已实现的新功能
 
 - **h WonderLantern设置** 集中提供扩展设置。项目声明页分别显示加载器 ABI 和卡模块版本。
-- **h4 f2设置优化**支持主副拨盘交换，以及分配 OK 和 AF 候选点切换。在 f2 中将副选择器中央设为 OK 后，仍可用副选择器四向操作菜单。
+- **h4 f2设置优化**支持主副拨盘交换，以及分配 OK 和 AF 候选点切换。先前版本的“摇杆操作菜单”已删除，可以在 f2 中将副选择器中央设为“OK”、副选择器设为“与多重选择器相同”达到同样功能。
 - **h7 C1／C2**为照片模式增加两个可调整尺寸的宽区域 AF 预设，可通过 i 菜单或已分配对焦模式／AF 区域模式的快捷键加拨盘切换。
 - **h8 启用新AF侦测模型**为照片 a4 增加「脸部和眼部侦测-增强」和「鸟类侦测」，分别使用 [Z7II Extensions PR #70](https://github.com/JKWTCN/z7ii-extensions/pull/70) 的 `people_twostage` 和 v0.45.0 的 `bird_twostage`。
 - **h10 星空红光模式**将后屏切换为红色，**h11 星光视图**提亮照片取景暗部。两项默认关闭，可以同时使用。
+- **明文设置** `Z7CONFIG.DAT`，如果某些设置导致死机，可以使用文本编辑器修改设置项
 
 还未完成的功能
 
@@ -80,7 +79,31 @@ v2.1 加载器 `EG161080.BIN`（ABI 5）及卡上模块 `Z7APP.BIN` 的参考 SH
 
 ### Linux & WSL
 
-需要 Python 3.10+、Clang 和 LLD。若同时构建模拟器，使用 Python 3.12+。以下命令在本仓库根目录执行。
+#### v2.1.7-alpha（ABI 7）
+
+在包含 `wonder-lantern-z7/` 的上层工作区根目录执行。将原厂 `Z_7_0380.bin` 放在该目录。以下命令使用工作区已有的 Conda 环境 `.linux-build/nikon`，需要 Python 3.12、Clang、LLD、Git、NumPy、Pillow、Unicorn 和项目的 Python 依赖。
+
+构建还需要以下本地文件和源码。
+
+- `scripts/`、`wonder-lantern-z30/` 和 `work/z7-type-a-public/z7-firmware-extensions/src/` 提供照片 AF 和字形工具。
+- `repos/z7ii-extensions/` 的 Git 历史须包含 PR #70 的合并提交 `46a6929`，用于提取模型和权重。
+- `work/z8-c312-type-a/modules/eg2070_031200.bi.payload.bin` 提供 Z8 C 3.12 的对焦区域尺寸表。
+- `C1-C2-ref/ref1.jpg` 和 `C1-C2-ref/ref2.jpg` 提供调框提示图标。构建会校验两张原图的 SHA-256。
+
+`--output` 必须指向尚不存在的目录。再次构建时请更换目录名。
+
+```bash
+PYTHONPATH=wonder-lantern-z7/src bash scripts/with_nikon_env.sh python -m z7_extensions build \
+  --source Z_7_0380.bin --llvm-bin .linux-build/nikon/bin \
+  --photo-subject-af --release-version v2.1.7-alpha \
+  --output wonder-lantern-z7/.private/build/card-abi7-alpha
+```
+
+输出目录包含配套的 `EG161080.BIN`、`Z7APP.BIN`、初始配置 `Z7CONFIG.DAT`、QEMU 用的 `loader.main.bin`、许可文件和 `build.json`。用清单中的 `sha256` 和 `card_sha256` 分别核对机身固件和卡模块。 [ABI 7 构建与验证](docs/SIDELOADING.md#abi-7-照片对象侦测与-c1c2)
+
+#### v2.1（ABI 5）
+
+在 `wonder-lantern-z7/` 仓库根目录执行。需要 Python 3.10+、Clang 和 LLD。若同时构建模拟器，使用 Python 3.12+。
 
 ```bash
 python -m pip install .
