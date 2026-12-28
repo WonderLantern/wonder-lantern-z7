@@ -2,7 +2,7 @@
 
 [English](https://github.com/WonderLantern/wonder-lantern-z7/blob/main/README.en.md)
 
-本仓库是面向 **尼康 Z7 一代 C 3.80 固件** 的独立研究分支。用户自行提供原厂 `Z_7_0380.bin`。v2.1（ABI 5）构建得到机身固件 `EG161080.BIN`、卡模块 `Z7APP.BIN` 和设置记录 `Z7MENU.DAT`。Type A 电子水平仪和紧凑直方图布局编入机身，其余功能由卡模块提供。 [实现与验证](docs/SIDELOADING.md)
+本仓库是面向 **尼康 Z7 一代 C 3.80 固件** 的独立研究分支。用户自行提供原厂 `Z_7_0380.bin`。v2.1.7-alpha（ABI 7）构建得到机身固件 `EG161080.BIN`、卡模块 `Z7APP.BIN` 和设置记录 `Z7CONFIG.DAT`。[实现与验证](docs/SIDELOADING.md)
 
 另外也可以尝试项目 https://github.com/tylermcm/nikon-z7-extensions
 
@@ -10,13 +10,21 @@
 
 ## v2.1.7-alpha（ABI 7）
 
-尼康初代 Z7 C 3.80 的实机反馈确认，`card-abi7-af-fix10` 构建除下列 5 GHz Wi-Fi 和 XPAN 的限制外，其余功能均通过验证。请配套使用同次构建的 `EG161080.BIN` 和 `Z7APP.BIN`，扩展设置保存在卡根目录的 `Z7CONFIG.DAT`。项目声明分别显示加载器 ABI 和卡模块版本。
+本版对应构建 `card-abi7-af-afc-fixed`。请配套使用同次构建的 `EG161080.BIN` 和 `Z7APP.BIN`，扩展设置保存在卡根目录的 `Z7CONFIG.DAT`。
 
-- **h4「f2设置优化」**支持主副拨盘交换，以及分配 OK 和 AF 候选点切换。
+机身固件 `EG161080.BIN` 的 SHA-256 为 `4b7161157af3b61d686cfcfc83556fb7764da149febec13bcb7aa3b65f026052`。
+
+已实现的新功能
+
+- **h WonderLantern设置** 集中提供扩展设置。项目声明页分别显示加载器 ABI 和卡模块版本。
+- **h4 f2设置优化**支持主副拨盘交换，以及分配 OK 和 AF 候选点切换。在 f2 中将副选择器中央设为 OK 后，仍可用副选择器四向操作菜单。
 - **h7 C1／C2**为照片模式增加两个可调整尺寸的宽区域 AF 预设，可通过 i 菜单或已分配对焦模式／AF 区域模式的快捷键加拨盘切换。
-- **h8「启用新AF侦测模型」**为照片 a4 增加「脸部和眼部侦测-增强」和「鸟类侦测」，分别使用 Z7II Extensions PR #70 的 `people_twostage` 和 v0.45.0 的 `bird_twostage`。
+- **h8 启用新AF侦测模型**为照片 a4 增加「脸部和眼部侦测-增强」和「鸟类侦测」，分别使用 [Z7II Extensions PR #70](https://github.com/JKWTCN/z7ii-extensions/pull/70) 的 `people_twostage` 和 v0.45.0 的 `bird_twostage`。
+- **h10 星空红光模式**将后屏切换为红色，**h11 星光视图**提亮照片取景暗部。两项默认关闭，可以同时使用。
+
+还未完成的功能
+
 - **h9「5 GHz Wi-Fi (US)」**默认关闭。开启后在下一次无线初始化时请求美国地区配置，实际 5 GHz 连接仍待验证。
-- **h10「星空红光模式」**将后屏切换为红色，**h11「星光视图」**提亮照片取景暗部。两项默认关闭，可以同时使用。
 - **h12「XPAN 取景 65:24」**默认关闭。实机确认取景有 65:24 遮幅，JPEG 和 NEF 仍按原厂画幅保存，宽幅成片需后期裁切。
 
 ## v2.1（ABI 5）
