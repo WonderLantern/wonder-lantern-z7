@@ -2,13 +2,24 @@
 
 [简体中文](https://github.com/WonderLantern/wonder-lantern-z7/blob/main/README.md)
 
-This independent research fork targets the **original Nikon Z7 running C 3.80**. Supply the original `Z_7_0380.bin`. The build produces the camera firmware `EG161080.BIN`, card module `Z7APP.BIN`, and settings file `Z7MENU.DAT`. The firmware includes the Type A virtual horizon and compact histogram layout. The card module adds wide-area AF detection, AF-ON shortcuts, and the combined histogram and horizon display. [Implementation and validation](docs/SIDELOADING.md)
+This independent research fork targets the **original Nikon Z7 running C 3.80**. Supply the original `Z_7_0380.bin`. The v2.1 build (ABI 5) produces the camera firmware `EG161080.BIN`, card module `Z7APP.BIN`, and settings file `Z7MENU.DAT`. The firmware includes the Type A virtual horizon and compact histogram layout. The card module adds wide-area AF detection, AF-ON shortcuts, and the combined histogram and horizon display. [Implementation and validation](docs/SIDELOADING.md)
 
 Another project for this camera is also available. [Nikon Z7 Extensions](https://github.com/tylermcm/nikon-z7-extensions)
 
 **Experimental firmware can cause data loss, make the camera unresponsive, or affect Nikon warranty coverage. If you choose to use it, the author accepts no responsibility for resulting problems.** [Risk notice](RISK_NOTICE.md)
 
-## Current version · v2.1
+## v2.1.7-alpha (ABI 7)
+
+Build `card-abi7-af-fix10` passed physical testing on an original Nikon Z7 running C 3.80, with the 5 GHz Wi-Fi and XPAN limitations listed below. Pair `EG161080.BIN` and `Z7APP.BIN` from the same build. Extension settings are stored in `Z7CONFIG.DAT` at the card root. Project Notice shows the loader ABI and the card module version.
+
+- **h4 f2 optimization** adds main/sub-command dial swapping and lets users assign OK or AF candidate cycling.
+- **h7 C1/C2** adds two resizable wide-area AF presets for still photography. Switch presets from the i menu or by using the command dial with a control assigned to Focus mode/AF-area mode.
+- **h8 New AF detection models** adds enhanced face and eye detection and bird detection to photo a4. These use `people_twostage` from Z7II Extensions PR #70 and `bird_twostage` from v0.45.0, respectively.
+- **h9 5 GHz Wi-Fi (US)** defaults to Off. When enabled, it requests the US profile at the next wireless initialization. Actual 5 GHz connectivity remains unverified.
+- **h10 Red night mode** turns the rear LCD red, and **h11 Starlight view** brightens shadows in still photo live view. Both default to Off and can be used together.
+- **h12 XPAN framing 65:24** defaults to Off. The 65:24 live-view mask was confirmed on camera. JPEG and NEF files retain the native image area and can be cropped in post.
+
+## v2.1 (ABI 5)
 
 Highlights and fixes in v2.1
 
