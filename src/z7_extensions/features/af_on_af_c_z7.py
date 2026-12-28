@@ -18,7 +18,7 @@ AF_ON_PRESSED = 0x10
 FOCUS_MODE = 0x567
 AF_S, AF_C = 1, 2
 FOCUS_AREA = 0x568
-PINPOINT, SINGLE_POINT = 0, 1
+SINGLE_POINT = 1
 
 
 def _install_center(plan):
@@ -37,11 +37,10 @@ def _install_center(plan):
         ldr r0,[r6,#{AF_ON_PRESSED}]; tst r0,#{AF_ON_MASK}; beq done;
 
         movw r0,#{FOCUS_MODE}; {invoke(0x104065A4)}
-        cmp r0,#{AF_S}; beq pinpoint;
+        cmp r0,#{AF_S}; beq single_point;
         cmp r0,#{AF_C}; bne done;
-        movs r7,#{SINGLE_POINT}; b read_area;
-        pinpoint: movs r7,#{PINPOINT};
-        read_area: movw r0,#{FOCUS_AREA}; {invoke(0x104065A4)}
+        single_point: movs r7,#{SINGLE_POINT};
+        movw r0,#{FOCUS_AREA}; {invoke(0x104065A4)}
         cmp r0,#6; bhi done;
         mov r8,r0; cmp r0,r7; beq applied;
         movw r0,#{FOCUS_AREA}; mov r1,r7; {invoke(0x104065B0)}
@@ -79,7 +78,7 @@ def _install_center(plan):
               bytes.fromhex("bd49dff800b395f83800"))
     return dict(handler=hex(handler), state=hex(state), focus_lock=hex(focus_lock),
                 preference_marker=hex(CENTER_MARKER), focus_area=hex(FOCUS_AREA),
-                pinpoint=PINPOINT, single_point=SINGLE_POINT)
+                single_point=SINGLE_POINT)
 
 
 def install_input(plan):

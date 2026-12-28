@@ -30,21 +30,24 @@ def configure(plan, grid_functions, code, thirds_table, choices=None):
     descriptor = im.words(0x114D30CC, 4)
     if descriptor[0] != 7 or descriptor[2] != RAW:
         raise ValueError('Unexpected original grid scalar descriptor')
-    original = plan.alloc(bytes(64))
-    reader = plan.alloc(bytes(160))
     c, call = constant, invoke
-    plan.put(original, assemble(f'''
-        push {{r3-r5,lr}}; mov r4,r1; movs r1,#0; str r1,[r4];
-        {tail(GETTER + 8)}
-    ''', original, 64))
-    plan.put(reader, assemble(f'''
-        push {{r4-r8,lr}}; mov r4,r0; mov r5,r1; {call(original)}
-        mrs r7,apsr; mov r6,r0; {c('r0', 0x102D)} cmp r4,r0; bne unchanged;
-        cmp r6,#1; bne unchanged; ldr r0,[r5]; cmp r0,#2; bne unchanged;
-        movs r0,#1; str r0,[r5];
-        unchanged: mov r0,r6; msr APSR_nzcvq,r7; pop {{r4-r8,pc}};
-    ''', reader, 160))
-    plan.edit(GETTER, jump(GETTER, reader, 8), 'Normalize native grid third value at scalar reads', EXPECTED)
+    original = reader = None
+    firmware_menu = getattr(plan, "firmware_menu", False)
+    if not firmware_menu:
+        original = plan.alloc(bytes(64))
+        reader = plan.alloc(bytes(160))
+        plan.put(original, assemble(f'''
+            push {{r3-r5,lr}}; mov r4,r1; movs r1,#0; str r1,[r4];
+            {tail(GETTER + 8)}
+        ''', original, 64))
+        plan.put(reader, assemble(f'''
+            push {{r4-r8,lr}}; mov r4,r0; mov r5,r1; {call(original)}
+            mrs r7,apsr; mov r6,r0; {c('r0', 0x102D)} cmp r4,r0; bne unchanged;
+            cmp r6,#1; bne unchanged; ldr r0,[r5]; cmp r0,#2; bne unchanged;
+            movs r0,#1; str r0,[r5];
+            unchanged: mov r0,r6; msr APSR_nzcvq,r7; pop {{r4-r8,pc}};
+        ''', reader, 160))
+        plan.edit(GETTER, jump(GETTER, reader, 8), 'Normalize native grid third value at scalar reads', EXPECTED)
     code['geometry'] = f'''
         push {{r1,r2}}; {c('r0', 0x1064FD90)} {c('r1', RAW)} ldr r2,[r1];
         cmp r2,#2; bne chosen; {c('r0', thirds_table)}
@@ -66,13 +69,18 @@ def configure(plan, grid_functions, code, thirds_table, choices=None):
     del code['cold']
     grid_functions.pop('cold')
     plan.features['grid_native'] = dict(raw_scalar=hex(RAW), property='0x102D',
-        getter=hex(GETTER), reader=hex(reader), original_getter=hex(original),
         stored_values={'Off': 0, '4x4': 1, '3x3': 2}, native_read_value_for_3x3=1,
         native_records=89, custom_journal_hooks=False, custom_workspace=False,
         limitations=['Emulator-only experiment; physical installation not cleared.',
                      'Stock selected menu/display consumers treat stored 2 as Off.',
                      'Generic property consumers, user presets and shutdown need validation.',
                      'Off resets the stored choice; no independent last-type memory.'])
+    if firmware_menu:
+        plan.features['grid_native'].update(getter=hex(GETTER), stock_d9_master=True)
+        del plan.features['grid_native']['native_read_value_for_3x3']
+    else:
+        plan.features['grid_native'].update(getter=hex(GETTER), reader=hex(reader),
+                                           original_getter=hex(original))
     if choices is not None:
         configure_layouts(plan, code, thirds_table, reader, original, choices)
 
@@ -88,14 +96,15 @@ def configure_layouts(plan, code, thirds_table, reader, original, choices):
         value_gate = ''.join(f'cmp r0,#{value}; beq enabled; ' for value in normalized_values)
         value_gate += 'b unchanged; enabled: '
     raw = preferences.address(plan, RAW)
-    projected_value = (f"{c('r0', raw)} ldr r0,[r0]; cbz r0,projected; movs r0,#1; projected: "
-                       if raw != RAW else f"ldr r0,[r5]; {value_gate} movs r0,#1; ")
-    plan.put(reader, assemble(f'''
-        push {{r4-r8,lr}}; mov r4,r0; mov r5,r1; {call(original)}
-        mrs r7,apsr; mov r6,r0; {c('r0', 0x102D)} cmp r4,r0; bne unchanged;
-        cmp r6,#1; bne unchanged; {projected_value} str r0,[r5];
-        unchanged: mov r0,r6; msr APSR_nzcvq,r7; pop {{r4-r8,pc}};
-    ''', reader, 160))
+    if reader is not None:
+        projected_value = (f"{c('r0', raw)} ldr r0,[r0]; cbz r0,projected; movs r0,#1; projected: "
+                           if raw != RAW else f"ldr r0,[r5]; {value_gate} movs r0,#1; ")
+        plan.put(reader, assemble(f'''
+            push {{r4-r8,lr}}; mov r4,r0; mov r5,r1; {call(original)}
+            mrs r7,apsr; mov r6,r0; {c('r0', 0x102D)} cmp r4,r0; bne unchanged;
+            cmp r6,#1; bne unchanged; {projected_value} str r0,[r5];
+            unchanged: mov r0,r6; msr APSR_nzcvq,r7; pop {{r4-r8,pc}};
+        ''', reader, 160))
     tables = {1: 0x1064FD90, 2: thirds_table}
     for _, _, _, value, count in choices[2:-1]:
         if count == 2:
@@ -124,14 +133,23 @@ def configure_layouts(plan, code, thirds_table, reader, original, choices):
     start, end = code['enter'].index('select:'), code['enter'].index('mark:')
     code['enter'] = code['enter'][:start] + selection + code['enter'][end:]
     if raw != RAW:
+        firmware_menu = getattr(plan, "firmware_menu", False)
+        if firmware_menu:
+            _install_grid_visibility(plan, raw)
         for name, _, _, value, _ in choices:
-            code[name] = f"""
-                push {{r4,lr}}; {c('r0', raw)} movs r4,#{value}; str r4,[r0];
-                {call(preferences.save_target(plan))}
+            # Returning to live view already rebuilds the native grid from
+            # d9 and our geometry table. The settings screen only saves the
+            # selection, since calling the show routine here draws over MENU.
+            refresh = "" if firmware_menu else f"""
                 movs r0,#1; cbnz r4,show;
                 {call(0x1037723A)} b done;
                 show: {call(0x10377236)}
-                done: movs r0,#0; pop {{r4,pc}};
+                done:
+            """
+            code[name] = f"""
+                push {{r4,lr}}; {c('r0', raw)} movs r4,#{value}; str r4,[r0];
+                {call(preferences.save_target(plan))}
+                {refresh} movs r0,#0; pop {{r4,pc}};
             """
     if 3 not in tables:
         plan.features['grid_native'].update(
@@ -141,6 +159,10 @@ def configure_layouts(plan, code, thirds_table, reader, original, choices):
             limitations=['Emulator-only experiment; no hardware installation clearance.',
                          'Stock selected menu/display consumers treat stored 2 and 4 as Off.',
                          'Off stores zero and forgets the previous layout.'])
+        if getattr(plan, "firmware_menu", False):
+            plan.features['grid_native'].update(normalized_values=[], limitations=[
+                'Grid display requires the stock d9 switch to be On.',
+            ])
         return
     # The native descriptor has independent first-line origins and repeat
     # intervals. Adjust these only after Nikon has computed viewport/crop/style.
@@ -176,3 +198,16 @@ def configure_layouts(plan, code, thirds_table, reader, original, choices):
                      'Stock selected menu/display consumers treat stored 2..5 as Off.',
                      'Generic property consumers, user presets and shutdown need validation.',
                      'Off stores zero and forgets the previous layout.'])
+
+
+def _install_grid_visibility(plan, raw):
+    site = 0x10377060
+    target = plan.alloc(assemble(f"""
+        push.w {{r4-r8,sb,sl,lr}}; movs r6,#0;
+        mov sb,r0; cbz r0,done;
+        {constant('r5', raw)} ldr r5,[r5]; cbnz r5,done;
+        mov sb,r6;
+        done: {tail(site + 8)}
+    """, plan.address, 128))
+    plan.edit(site, jump(site, target, 8), "Honor the card grid Off choice in the native renderer",
+              bytes.fromhex('2de9f04700268146'))

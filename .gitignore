@@ -22,6 +22,7 @@ __pycache__/
 *.wav
 *.WAV
 *.png
+!/src/z7_extensions/features/firmware_menu_badges/h*.png
 *.jpg
 *.jpeg
 *.ppm

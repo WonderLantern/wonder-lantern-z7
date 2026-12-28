@@ -1,6 +1,7 @@
 """Add the ISO shortcut switch to the Z7 C 3.80 Custom Settings menu."""
 
 import struct
+from functools import partial
 
 from .. import preferences
 from ..assembly import assemble, constant, invoke, jump
@@ -28,13 +29,16 @@ def _words(*words):
     return struct.pack(f"<{len(words)}I", *words)
 
 
-def _assemble(plan, source):
-    return plan.alloc(assemble(source, plan.address, 768))
+def _assemble(plan, source, capacity=768):
+    return plan.alloc(assemble(source, plan.address, capacity))
 
 
-def _hook(plan, site, expected, name, source):
-    code = _assemble(plan, source)
-    plan.edit(site, jump(site, code, len(expected)), name, expected)
+def _hook(plan, site, expected, name, source, *, capacity=768, resident_for=None):
+    code = _assemble(plan, source, capacity)
+    if resident_for is None:
+        plan.edit(site, jump(site, code, len(expected)), name, expected)
+    else:
+        resident_for.resident_fallbacks[site] = code
     return code
 
 
@@ -47,10 +51,15 @@ def _events(plan, original, count, replacements):
     return plan.alloc(b"".join(_words(*replacements.get(event[0], event)) for event in events))
 
 
-def install_labels(plan, labels):
+def install_labels(plan, labels, bitmap_ids=None, *, resident_for=None):
+    hook = partial(_hook, plan, resident_for=resident_for)
+    fallbacks = getattr(plan, "resident_fallbacks", {})
+    style_fallback = fallbacks.get(0x104BD22C)
+    preserve_fallback = fallbacks.get(0x104BD2B6)
+    text_fallback = fallbacks.get(0x104BD4FC)
     # Keep the custom resource ID for text and use a stock ID for font style.
     style_ids, style_values, preserve_ids, data = [], [], [], []
-    for resource, (style, english, *translation) in labels.items():
+    for resource, (style, english, *translation) in (labels.items() if bitmap_ids is None else ()):
         style_ids.append(f"movw r3,#{resource}; cmp r2,r3; beq style_{resource};")
         style_values.append(f"style_{resource}: movw r2,#{style}; b apply_style;")
         preserve_ids.append(f"movw r3,#{resource}; cmp r2,r3; beq custom_label;")
@@ -68,48 +77,102 @@ def install_labels(plan, labels):
             data.append(f"simplified_{resource}: " + payload(translation[0]))
         data.append(f"next_{resource}:")
 
-    _hook(plan, 0x104BD22C, bytes.fromhex("fa4b4ff0000239b1"),
+    bitmap_check = ""
+    style_select = f"{' '.join(style_ids)} b original; {''.join(style_values)}"
+    preserve_select = f"{' '.join(preserve_ids)} b original;"
+    text_select = ' '.join(data)
+    if bitmap_ids:
+        first, count = bitmap_ids
+        bitmap_check = f"""
+            cmp r1,#0; bne text_style;
+            ldr r2,[r0]; movw r3,#{first}; subs r2,r2,r3;
+            cmp r2,#{count}; bhs original; bx lr;
+            text_style:
+        """
+        lookup = _install_label_table(plan, labels)
+        find = f"push {{r3,lr}}; {invoke(lookup)} pop.w {{r3,lr}}; cmp.w r12,#0;"
+        style_select = f"{find} beq original; ldrh r2,[r12,#2];"
+        preserve_select = f"{find} bne custom_label; b original;"
+        text_select = f"""
+            push {{r2,lr}}; mov r2,r1; {invoke(lookup)} pop.w {{r2,lr}};
+            cmp.w r12,#0; beq original;
+            cmp r0,#8; bne english;
+            ldr.w r12,[r12,#8]; b copy;
+            english: ldr.w r12,[r12,#4];
+            copy:
+            push {{r0,lr}}; adds.w r0,r12,#4; str r0,[r2];
+            ldr.w r0,[r12]; str r0,[r3]; pop {{r0,pc}};
+            original:
+        """
+    hook(0x104BD22C, bytes.fromhex("fa4b4ff0000239b1"),
           "Style custom labels with native menu fonts", f"""
-        cmp r1,#1; bne original;
-        ldr r2,[r0]; {''.join(style_ids)} b original;
-        {''.join(style_values)}
+        {bitmap_check} cmp r1,#1; bne original;
+        ldr r2,[r0]; {style_select}
         apply_style: str r2,[r0];
         original:
+        {tail(style_fallback) if style_fallback else ''}
         {constant('r3', 0xA180F1AC)} mov.w r2,#0; cbnz r1,check;
         {tail(0x104BD244)}
         check: {tail(0x104BD234)}
     """)
-    _hook(plan, 0x104BD2B6, bytes.fromhex("38b50546d7480121c468"),
+    hook(0x104BD2B6, bytes.fromhex("38b50546d7480121c468"),
           "Keep custom resources for native text lookup", f"""
-        ldr r2,[r0]; {''.join(preserve_ids)} b original;
+        ldr r2,[r0]; {preserve_select}
         custom_label:
         {constant('r0', 0xA180F1AC)} ldr r0,[r0,#12]; bx lr;
         original:
+        {tail(preserve_fallback) if preserve_fallback else ''}
         push {{r3,r4,r5,lr}}; mov r5,r0;
         {constant('r0', 0xA180F1AC)} movs r1,#1; ldr r4,[r0,#12];
         {tail(0x104BD2C0)}
     """)
-    return _hook(plan, 0x104BD4FC, bytes.fromhex("2de9ff4101211d46"),
+    return hook(0x104BD4FC, bytes.fromhex("2de9ff4101211d46"),
                  "Supply custom UTF-16 menu labels", f"""
-        {' '.join(data)}
+        {text_select}
+        {tail(text_fallback) if text_fallback else ''}
         push.w {{r0-r8,lr}}; movs r1,#1; mov r5,r3;
         {tail(0x104BD4FC + 8)}
         length: str.w r12,[r3]; bx lr;
+    """, capacity=1024)
+
+
+def _install_label_table(plan, labels):
+    strings, entries = {}, []
+    for resource, (style, english, *translation) in labels.items():
+        pointers = []
+        for text in (english, translation[0] if translation else english):
+            if text not in strings:
+                encoded = text.encode("utf-16-le")
+                strings[text] = plan.alloc(_words(len(encoded)) + encoded + b"\0\0")
+            pointers.append(strings[text])
+        entries.append(struct.pack("<2H2I", resource, style, *pointers))
+    table = plan.alloc(b"".join(entries))
+    return _assemble(plan, f"""
+        push {{r0,r1}}; {constant('r12', table)} movs r0,#{len(entries)};
+        row: ldrh r1,[r12]; cmp r1,r2; beq found;
+        add.w r12,r12,#12; subs r0,#1; bne row;
+        mov.w r12,#0;
+        found: pop {{r0,r1}}; bx lr;
     """)
 
 
 def _three_row_geometry(plan):
+    if getattr(plan, "firmware_menu", False) and hasattr(plan, "three_row_geometry"):
+        return plan.three_row_geometry
     rectangles = [
         plan.alloc(b"".join(struct.pack("<4h", left, y + top, right, y + bottom)
                             for y in (110, 214, 318)))
         for left, top, right, bottom in ((72, 0, 702, 48), (150, 4, 690, 44), (690, 0, 696, 48))
     ]
-    return plan.alloc(_words(3, *rectangles))
+    address = plan.alloc(_words(3, *rectangles))
+    if getattr(plan, "firmware_menu", False):
+        plan.three_row_geometry = address
+    return address
 
 
 def _install_page(plan, *, page=PAGE, label_id=LABEL, controls_ids=(ON_CONTROL, OFF_CONTROL),
                   preference=PREFERENCE, on_marker=ON_MARKER, pointer=PAGE_POINTER,
-                  clear_gesture=True, defer_getter=False, alternate=None, choices=None):
+                  clear_gesture=True, defer_getter=False, alternate=None, choices=None, apply=None):
     im = plan.image
     obj = list(im.words(0xA1836F8C, 11))
     meta = list(im.words(obj[10], 7))
@@ -148,13 +211,16 @@ def _install_page(plan, *, page=PAGE, label_id=LABEL, controls_ids=(ON_CONTROL, 
         row[:3] = [label, 0xFFFF, label_id]
         row[6] = control
         controls.append(_words(*row))
-        handler = _assemble(plan, f"""
+        handler_code = f"""
             {constant('r2', STATE) + ' movs r1,#0; str r1,[r2];' if clear_gesture else ''}
             {constant('r2', preference)} movw r1,#{marker};
             ldrh r3,[r2]; cmp r1,r3; beq unchanged;
             strh r1,[r2]; dmb ish; {tail(preferences.save_target(plan))}
             unchanged: bx lr;
-        """)
+        """
+        if apply:
+            handler_code = f"movw r0,#{marker}; {tail(apply)}"
+        handler = _assemble(plan, handler_code)
         handlers[name] = hex(handler)
         dispatch.append(_events(plan, templates[stock_row], 17, {
             0x239: (0x239, handler | 1, 0, 0x3A1),
@@ -267,7 +333,7 @@ def _install_list_rendering(plan, callbacks, *, iso, af_on, focal, joystick, wid
               _words(0x104ECF15))
 
 
-def _install_page_resolver(plan, pages):
+def _install_page_resolver(plan, pages, *, resident_for=None):
     cases = []
     for page, pointer, template in pages:
         cases.append(f"""
@@ -275,8 +341,13 @@ def _install_page_resolver(plan, pages):
             {constant('r2', pointer)} {constant('r3', template)} b lookup;
             next_{page}:
         """)
+    fallback = getattr(plan, "resident_fallbacks", {}).get(0x103FCCC2)
+    page_check = getattr(plan, "photo_af_entries", {}).get("z7_card_f2_page_check")
+    check = (f"push.w {{r0-r3,r12,lr}}; {invoke(page_check)} pop.w {{r0-r3,r12,lr}};"
+             if page_check else "")
     return _hook(plan, 0x103FCCC2, bytes.fromhex("072802464ff0000008d24e48"),
                  "Resolve the extended settings pages", f"""
+        {check}
         cmp r0,#2; bne original;
         {' '.join(cases)} b original;
         lookup: ldr r0,[r2]; cmp r0,#0; bne done;
@@ -288,17 +359,17 @@ def _install_page_resolver(plan, pages):
         dmb ish; str r0,[r4];
         return_page: pop {{r4-r6,pc}};
         done: bx lr;
-        original: cmp r0,#7; mov r2,r0; mov.w r0,#0; bhs invalid;
+        original: {tail(fallback) if fallback else ''}
+        cmp r0,#7; mov r2,r0; mov.w r0,#0; bhs invalid;
         {constant('r0', 0xA200DA5C)} {tail(0x103FCCCE)}
         invalid: bx lr;
-    """)
+    """, resident_for=resident_for)
 
 
-def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, additional_labels=None):
+def _install_legacy_list(plan, *, iso, af_on, focal, joystick, wide_area):
     from . import focal_length_menu_z7 as d12, menu_joystick_z7 as joy, wide_area_af_z7 as wide
 
     im = plan.image
-    wide_area = wide.PREFERENCE in getattr(plan, "card_preferences", {})
     meta_address = 0xA18719E8
     meta = list(im.words(meta_address, 7))
     obj = im.words(0xA18367FC, 11)
@@ -373,6 +444,17 @@ def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, ad
     if iso or af_on or focal or joystick or wide_area:
         _install_list_rendering(plan, obj[4], iso=iso, af_on=af_on, focal=focal,
                                 joystick=joystick, wide_area=wide_area)
+
+
+def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, additional_labels=None):
+    from . import firmware_menu_z7 as firmware
+    from . import focal_length_menu_z7 as d12, menu_joystick_z7 as joy, wide_area_af_z7 as wide
+
+    wide_area = wide.PREFERENCE in getattr(plan, "card_preferences", {})
+    firmware_menu = getattr(plan, "firmware_menu", False)
+    if not firmware_menu:
+        _install_legacy_list(plan, iso=iso, af_on=af_on, focal=focal,
+                             joystick=joystick, wide_area=wide_area)
     labels = {LABEL: (0x291, "ISO button double-click", "连按ISO按钮切换ISO AUTO")} if iso else {}
     if af_on:
         labels[AF_LABEL] = (0x291, "Use AF-C with AF-ON", "AF-ON对焦使用AF-C")
@@ -380,19 +462,48 @@ def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, ad
             labels[AF_LABEL] = (0x291, "Custom AF-ON function", "自定义AF-ON功能")
             labels[AF_MODE_LABEL] = (0x232, "Switch AF-S to AF-C", "AF-S切换为AF-C")
             labels[AF_CENTER_LABEL] = (0x232, "Switch to center-point AF", "切换为中央单点对焦")
-    if joystick:
+    if joystick and not getattr(plan, "af_module", False):
         labels[joy.TITLE] = joy.LABEL
     labels.update(additional_labels or {})
     if focal:
         labels.update(d12.LABELS)
     if wide_area:
         labels[wide.TITLE] = wide.LABEL
-    label = install_labels(plan, labels)
-    common = dict(parent_page=PARENT_PAGE, default="off", label_lookup=hex(label),
+    if firmware_menu:
+        firmware.install_resident(plan)
+        if plan.af_module:
+            labels.update(firmware.notice_versions(plan.release_version))
+        labels.update(firmware.CARD_LABELS)
+        from . import grid_native_z7
+        settings = [(firmware.GRID_PAGE, firmware.GRID_LABEL, firmware.GRID_CONTROL,
+                     grid_native_z7.RAW, 1, firmware.GRID_STATUS, 0)]
+        if focal:
+            settings.append((d12.PAGE, d12.TITLE, d12.CONTROL, d12.PREFERENCE, d12.ALWAYS, None, d12.OFF))
+        if iso:
+            settings.append((PAGE, LABEL, CONTROL, PREFERENCE, 0, ON_MARKER, 0))
+        if plan.af_module:
+            from . import f2_z7
+            settings.append((f2_z7.SWITCH_PAGE, f2_z7.TITLE, f2_z7.CONTROL,
+                             plan.f2_options + 6 * 4, 1, 1, 0))
+        elif joystick:
+            settings.append((joy.PAGE, joy.TITLE, joy.CONTROL, joy.PREFERENCE, 0, joy.ON_MARKER, 0))
+        if af_on:
+            settings.append((AF_PAGE, AF_LABEL, AF_CONTROL, af.PREFERENCE, 0, None, 0))
+        if wide_area:
+            settings.append((wide.PAGE, wide.TITLE, wide.CONTROL, wide.PREFERENCE, 0, wide.ON_MARKER, 0))
+    extra_pages = []
+    bitmap_ids = firmware.bitmap_ids(len(settings)) if firmware_menu else None
+    if getattr(plan, "af_module", False):
+        from . import photo_subject_af_z7
+        extra_pages = photo_subject_af_z7.install_settings(plan, settings, labels)
+        first, count = firmware.bitmap_ids(len(settings))
+        bitmap_ids = first, count + len(plan.photo_af_icons)
+    label = install_labels(plan, labels, bitmap_ids)
+    common = dict(parent_page=firmware.PAGE if firmware_menu else PARENT_PAGE, default="off", label_lookup=hex(label),
                   journal_record=None if hasattr(plan, "card_save") else 55, journal_schema_records=89, save_request=hex(preferences.save_target(plan)))
     alternate = None
     pages = []
-    shared_resolver = focal or joystick or wide_area
+    shared_resolver = focal or joystick or wide_area or firmware_menu
     if af_on:
         controls_ids, choices = AF_CONTROLS, None
         if hasattr(plan, "card_preferences"):
@@ -419,7 +530,7 @@ def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, ad
             row=ROW + int(focal) + int(wide_area), control=CONTROL,
             preference=hex(preferences.address(plan, PREFERENCE)), on_marker=hex(ON_MARKER),
         )
-    if joystick:
+    if joystick and not getattr(plan, "af_module", False):
         info, template = _install_page(
             plan, page=joy.PAGE, label_id=joy.TITLE, controls_ids=joy.CONTROLS,
             preference=joy.PREFERENCE, on_marker=joy.ON_MARKER, pointer=joy.PAGE_POINTER,
@@ -446,6 +557,13 @@ def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, ad
             row=wide.ROW, control=wide.CONTROL, preference=hex(preferences.address(plan, wide.PREFERENCE)),
             on_marker=hex(wide.ON_MARKER),
         ))
+    if firmware_menu:
+        pages = firmware.install(plan, settings) + pages + extra_pages
+        rows = plan.features["firmware_menu"]["rows"]
+        for feature in ("focal_length", "iso_double_click", "af_on_af_c", "menu_joystick", "wide_area_af"):
+            if "menu" in plan.features.get(feature, {}):
+                info = plan.features[feature]["menu"]
+                info.update(parent_page=firmware.PAGE, row=rows[info["control"]])
     if shared_resolver:
         resolver = _install_page_resolver(plan, pages)
         for feature in ("focal_length", "iso_double_click", "af_on_af_c", "menu_joystick", "wide_area_af"):

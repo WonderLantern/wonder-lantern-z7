@@ -1,7 +1,8 @@
-"""Let the Z7 sub-selector navigate settings and photo playback."""
+"""Let the Z7 sub-selector navigate settings, the i menu and photo playback."""
 
 from .. import preferences
 from ..assembly import assemble, constant, invoke, jump
+from ..platform.z7_380 import I_MENU_STATE, SHOOTING_UI_STATE
 from .grid_z7 import tail
 
 PAGE, CONTROL, TITLE = 0x1C65, 0x7A55, 0x7A58
@@ -50,11 +51,31 @@ def install(plan, *, playback=False):
             bx lr;
         """
 
+    af = getattr(plan, "photo_af_entries", {})
+    editor_entry = af.get("z7_card_af_editor_active")
+    editor = ""
+    if editor_entry:
+        # The size editor supports both controls even when menu navigation is off.
+        editor = f"""
+            ldr r2,[r0,#8]; movw r3,#{JOYSTICK_DIRECTIONS | JOYSTICK_CENTER};
+            tst r2,r3; beq preference;
+            push {{r0,lr}}; {invoke(editor_entry)} mov r3,r0; pop.w {{r0,lr}};
+            cbnz r3,remap;
+            preference:
+        """
+
+    preference = (f"{constant('r1', plan.f2_options + 5 * 4)} ldr r2,[r1,#8]; cmp r2,#1; bne done;"
+                  f"ldr r2,[r1,#12]; cbnz r2,done;"
+                  f"ldr r1,[r1]; cmp r1,#1; bne done;"
+                  if af else f"{constant('r1', preferences.address(plan, PREFERENCE))} ldrh r1,[r1];"
+                             f"movw r2,#{ON_MARKER}; cmp r1,r2; bne done;")
     # Translate the input service's copy before it computes edges. The
     # original debounce and repeat logic sees the same bits as for the d-pad and OK.
     code = assemble(f"""
-        {constant('r1', preferences.address(plan, PREFERENCE))} ldrh r1,[r1];
-        movw r2,#{ON_MARKER}; cmp r1,r2; bne done;
+        {editor}
+        {preference}
+        {constant('r1', SHOOTING_UI_STATE)} ldrb r1,[r1];
+        cmp r1,#{I_MENU_STATE}; beq remap;
         {constant('r1', MENU_STACK)} ldr r1,[r1]; cbz r1,done;
         ldr r2,[r1,#8]; cbz r2,done;
         ldr r1,[r1,#12]; cbz r1,done;
@@ -72,21 +93,26 @@ def install(plan, *, playback=False):
         {playback_code}
     """, plan.address, 256)
     handler = plan.alloc(code)
+    photo_input = f"mov r0,r4; {invoke(af['z7_card_photo_input'])}" if af else ""
+    wide_input = f"mov r0,r4; {invoke(af['z7_custom_wide_input'])}" if af else ""
     # Replay the original copy and the r4 state pointer before notification.
     publish = plan.alloc(assemble(f"""
         push {{r4,lr}}; mov r1,r0; {constant('r4', INPUT_REPORT)}
         mov r0,r4; movs r2,#0x30; {invoke(0x10170A1C, thumb=False)}
+        {photo_input}
         mov r0,r4; {invoke(handler)}
+        {wide_input}
         {constant('r4', 0xA1815A74)}
         {tail(0x101B494E)}
-    """, plan.address, 64))
-    description = "Use the sub-selector as the multi-selector in the main settings menus"
+    """, plan.address, 128 if af else 64))
+    description = "Use the sub-selector in the main settings menus and i menu"
     if playback:
         description += " and photo playback"
     plan.edit(HOOK, jump(HOOK, publish, len(HOOK_BYTES)), description, HOOK_BYTES)
     plan.features["menu_joystick"] = dict(
         input_hook=hex(HOOK), handler=hex(handler), menu_root=hex(MENU_ROOT),
         directions=["right", "left", "up", "down"], center="OK",
+        i_menu=dict(shooting_state=I_MENU_STATE, center="OK", directions="multi-selector"),
     )
     if playback:
         plan.features["menu_joystick"]["photo_playback"] = dict(

@@ -9,6 +9,7 @@ import unittest
 
 from z7_extensions import card_loader as loader
 from z7_extensions.card_plan import MAX_FILE, MODULE, WORKSPACE, default_settings_file
+from z7_extensions.card_relocation import IMAGE_CAPACITY
 from z7_extensions.platform.z7_380 import BASE, SCATTER
 
 
@@ -20,9 +21,13 @@ class CardLoadTests(unittest.TestCase):
         cls.main = (directory / "loader.main.bin").read_bytes()
         cls.app = (directory / "Z7APP.BIN").read_bytes()
         cls.report = json.loads((directory / "build.json").read_text())
+        if cls.report["abi"] >= 7:
+            raise unittest.SkipTest("use the cached photo AF loader tests for this ABI")
 
     def run_load(self, content, *, bad_ram=False, fail_read=False, config=None,
-                 changes=(), settings_actions=(), short_write=False, auto_times=(), fail_app_attempts=0):
+                 changes=(), settings_actions=(), short_write=False, auto_times=(), fail_app_attempts=0,
+                 config_failures=(),
+                 allocation=0xA3000120, stage_allocation=0xA3400300, a4=None, f2_assignments=None):
         from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB
         from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1
         from unicorn.arm_const import UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_SP
@@ -44,6 +49,9 @@ class CardLoadTests(unittest.TestCase):
         cpu.mem_write(loader.STATE, struct.pack("<I", loader.READY))
         if bad_ram:
             cpu.mem_write(0xA18719FC, bytes(4))
+            if "firmware_menu" in self.report["features"]:
+                original = cpu.mem_read(0xA1827408, 1)[0]
+                cpu.mem_write(0xA1827408, bytes([original ^ 1]))
 
         def word(address):
             return struct.unpack("<I", cpu.mem_read(address, 4))[0]
@@ -51,19 +59,63 @@ class CardLoadTests(unittest.TestCase):
         calls = []
         file_entries = {loader.PATH, loader.CLEAR, loader.OPEN, loader.READ, loader.CLOSE,
                         loader.CLOCK, 0x102D86E6, 0x1027C048, 0x10377236, 0x1037723A}
-        instant, settings_cursor = 0, 0
+        photo_af = self.report['abi'] == 7
+        native_f2 = {0x1048: 0xA24F1898, 0x104C: 0xA24F18A8, 0x1054: 0xA24F18C8, 0x1057: 0xA24F18D4}
+        if photo_af:
+            file_entries.add(0x104065A4)
+            if f2_assignments is not None:
+                file_entries.add(0x104065B0)
+            for address, value in zip(native_f2.values(), f2_assignments or (0, 0, 0, 0)):
+                cpu.mem_write(address, struct.pack("<I", value))
+        if a4 is not None:
+            cpu.mem_map(0xA24E1000, 0x1000)
+            cpu.mem_write(0xA24F1784, struct.pack("<I", a4))
+            file_entries.add(0x104065B0)
+        cached = self.report['abi'] >= 6
+        capacity = self.report.get("cached_image_limit", IMAGE_CAPACITY)
+        file_limit = self.report.get("card_file_limit", MAX_FILE)
+        if cached:
+            file_entries.update((loader.ALLOCATE, loader.FREE))
+            if allocation:
+                cpu.mem_map(allocation & ~4095, (capacity + 0x11fff) & ~4095)
+            if photo_af and stage_allocation:
+                cpu.mem_map(stage_allocation & ~4095, (file_limit + 0x1fff) & ~4095)
+        self.instant = settings_cursor = 0
+        self.config_opens = 0
 
         def native(cpu, pc, _, _data):
-            nonlocal settings_cursor, fail_app_attempts
+            nonlocal settings_cursor, fail_app_attempts, config_failures
             args = [cpu.reg_read(reg) for reg in (UC_ARM_REG_R0, UC_ARM_REG_R1,
                                                   UC_ARM_REG_R2, UC_ARM_REG_R3)]
             context, first, second, third = args
             result = loader.SUCCESS
-            if pc in (0x10377236, 0x1037723A):
+            if pc == loader.ALLOCATE:
+                if photo_af and context == file_limit + 1:
+                    calls.append("allocate_staging")
+                    result = stage_allocation
+                else:
+                    self.assertEqual((context, first), (capacity + 0xffff, 0))
+                    calls.append('allocate')
+                    result = allocation
+            elif pc == loader.FREE:
+                if photo_af and context == stage_allocation:
+                    calls.append("free_staging")
+                else:
+                    self.assertEqual(context, allocation)
+                    calls.append('free')
+            elif pc in (0x10377236, 0x1037723A):
+                self.assertNotIn("firmware_menu", self.report["features"],
+                                 "A firmware-menu grid choice drew while settings were open")
                 self.assertEqual(context, 1)
                 result = 0
+            elif pc == 0x104065A4:
+                result = word(native_f2[context])
+            elif pc == 0x104065B0:
+                cpu.mem_write(native_f2[context] if context in native_f2 else 0xA24F1784,
+                              struct.pack("<I", first))
+                result = 1
             elif pc == loader.CLOCK:
-                cpu.mem_write(context, struct.pack("<II", 0, instant))
+                cpu.mem_write(context, struct.pack("<II", 0, self.instant))
             elif pc == loader.CLEAR:
                 cpu.mem_write(context, bytes(first))
             elif pc == loader.PATH:
@@ -78,15 +130,19 @@ class CardLoadTests(unittest.TestCase):
                         fail_app_attempts = max(0, fail_app_attempts - 1)
                     else:
                         cpu.mem_write(context + 8, struct.pack("<I", 17))
-                else:
-                    self.assertEqual(path, b"A:\\Z7MENU.DAT")
+                elif path in (b"A:\\Z7MENU.DAT", b"A:\\Z7CONFIG.DAT"):
                     self.assertIn(first, (0, 2))
                     self.assertEqual(second, 0)
-                    if config is None:
+                    self.assertEqual(path, b"A:\\Z7CONFIG.DAT" if photo_af else b"A:\\Z7MENU.DAT")
+                    self.config_opens += 1
+                    if config is None or config_failures[:1] == ("open",):
+                        config_failures = config_failures[1:]
                         result = 0
                     else:
                         settings_cursor = 0
                         cpu.mem_write(context + 8, struct.pack("<I", 18))
+                else:
+                    self.fail(f"Unexpected card file {path!r}")
             elif pc == 0x102D86E6:
                 self.assertEqual(word(context + 8), 18)
                 self.assertEqual(second, 0)
@@ -104,26 +160,34 @@ class CardLoadTests(unittest.TestCase):
                 if pc == loader.READ:
                     if handle == 17:
                         calls.append("read")
-                        self.assertEqual((first, second), (MODULE, MAX_FILE + 1))
+                        self.assertEqual((first, second), (stage_allocation if photo_af else MODULE, file_limit + 1))
                         data = content[:second]
                         if fail_read:
                             result = 0
                     else:
                         self.assertEqual(handle, 18)
-                        self.assertEqual(second, 33)
+                        self.assertEqual(second, 1537 if photo_af else 33)
                         data = config[settings_cursor:settings_cursor + second]
                         settings_cursor += len(data)
+                        if config_failures[:1] == ("read",):
+                            result = 0
+                            config_failures = config_failures[1:]
                     cpu.mem_write(first, bytes(data))
                     cpu.mem_write(third, struct.pack("<I", len(data)))
                 elif handle == 17:
                     calls.append("close")
                 else:
                     self.assertEqual(handle, 18)
+                    if config_failures[:1] == ("close",):
+                        result = 0
+                        config_failures = config_failures[1:]
             cpu.reg_write(UC_ARM_REG_R0, result)
             cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
 
-        for address in file_entries:
-            cpu.hook_add(UC_HOOK_CODE, native, begin=address, end=address)
+        self.loader_native_hooks = {
+            address: cpu.hook_add(UC_HOOK_CODE, native, begin=address, end=address)
+            for address in file_entries
+        }
 
         def execute(entry):
             cpu.reg_write(UC_ARM_REG_LR, end | 1)
@@ -133,26 +197,47 @@ class CardLoadTests(unittest.TestCase):
 
         entries = self.report["loader_functions"]
         if auto_times:
-            for instant in auto_times:
+            for self.instant in auto_times:
                 execute(int(entries["auto"], 16))
         else:
             execute(int(entries["load"], 16))
         settings = self.report["features"]["card_settings"]
-        prefs = int(settings["grid"], 16)
+        active = word(loader.ACTIVE_IMAGE) if cached else MODULE
+        delta = active - MODULE if active else 0
+        prefs = int(settings["grid"], 16) + delta
         for index, value in enumerate(changes):
             cpu.mem_write(prefs + index * 4, struct.pack("<I", value))
         if changes:
-            execute(int(settings["save"], 16))
+            execute(int(settings["save"], 16) + delta)
         for action in settings_actions:
-            execute(action)
+            execute(action + delta)
         self.assertEqual(word(0xA24F182C), 0)
         self.assertEqual(word(0xA24F2DA4) >> 16, 0)
         self.restored_preferences = struct.unpack("<5I", cpu.mem_read(prefs, 20))
-        self.wide_area_enabled = word(int(self.report["features"]["wide_area_af"]["menu"]["preference"], 16))
+        self.wide_area_enabled = word(int(self.report["features"]["wide_area_af"]["menu"]["preference"], 16) + delta)
+        if cached and active:
+            self.relocated_image = active, bytes(cpu.mem_read(active, capacity))
+        self.loader_cpu = cpu
+        self.histogram_rect = bytes(cpu.mem_read(0xA18273DE, 8))
+        self.category_count = word(0xA18719CC)
         return word(loader.STATE), word(0xA1836FB4), word(0xA18719FC), calls
 
+    def activate_cached_image(self, cpu, *, state_mapped=False):
+        if self.report['abi'] < 6:
+            return 0
+        self.assertEqual(self.run_load(self.app)[0], loader.ACTIVE)
+        address, image = self.relocated_image
+        cpu.mem_map(address, (len(image) + 4095) & ~4095)
+        cpu.mem_write(address, image)
+        cpu.mem_map(WORKSPACE & ~4095, 4096)
+        if not state_mapped:
+            cpu.mem_map(loader.STATE & ~4095, 4096)
+        cpu.mem_write(loader.STATE, struct.pack('<I', loader.ACTIVE))
+        cpu.mem_write(loader.ACTIVE_IMAGE, struct.pack('<I', address))
+        return address - MODULE
+
     def horizon_frames(self, state, *, evf=False):
-        from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB
+        from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_MODE_THUMB
         from unicorn.arm_const import (
             UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R3, UC_ARM_REG_SP,
         )
@@ -168,6 +253,20 @@ class CardLoadTests(unittest.TestCase):
         for page in (0xA181C000, 0xA1821000, 0xA1823000, 0xA1829000, 0xA201D000,
                      0xA24E1000, loader.STATE & ~4095, WORKSPACE & ~4095):
             cpu.mem_map(page, 4096)
+        cached = self.report['abi'] >= 6 and state == loader.ACTIVE
+        canvas_reads = 0
+        if cached:
+            active, image = self.relocated_image
+            cpu.mem_map(active, (len(image) + 4095) & ~4095)
+            cpu.mem_write(active, image)
+            cpu.mem_write(loader.ACTIVE_IMAGE, struct.pack('<I', active))
+
+            def count_canvas_reads(*_):
+                nonlocal canvas_reads
+                canvas_reads += 1
+
+            cpu.hook_add(UC_HOOK_MEM_READ, count_canvas_reads,
+                         begin=framebuffer, end=framebuffer + frame_size - 1)
         cpu.mem_write(loader.STATE, struct.pack("<I", state))
         cpu.mem_write(0xA1821374, struct.pack("<I", 1))
         cpu.mem_write(0xA1821380, struct.pack("<I", 2))
@@ -192,8 +291,15 @@ class CardLoadTests(unittest.TestCase):
                 self.assertEqual(cpu.reg_read(UC_ARM_REG_R0), 4 if evf else 1)
                 cpu.mem_write(cpu.reg_read(UC_ARM_REG_R3), struct.pack("<HH", width, height))
             if pc == clean:
-                self.assertEqual(cpu.reg_read(UC_ARM_REG_R0), framebuffer)
-                self.assertEqual(cpu.reg_read(UC_ARM_REG_R1), 0x4B0000)
+                address = cpu.reg_read(UC_ARM_REG_R0)
+                length = cpu.reg_read(UC_ARM_REG_R1)
+                if cached:
+                    self.assertEqual((address % 64, length % 64), (0, 0))
+                    self.assertLessEqual(framebuffer, address)
+                    self.assertLessEqual(address + length, framebuffer + frame_size)
+                    self.assertLessEqual(length, 65536)
+                else:
+                    self.assertEqual((address, length), (framebuffer, 0x4B0000))
             if pc == dirty:
                 self.assertEqual(cpu.reg_read(UC_ARM_REG_R0), widget)
             if pc == read_pose:
@@ -209,6 +315,8 @@ class CardLoadTests(unittest.TestCase):
         end = scratch + 0x100
 
         def execute(entry):
+            nonlocal canvas_reads
+            canvas_reads = 0
             cpu.reg_write(UC_ARM_REG_LR, end | 1)
             cpu.reg_write(UC_ARM_REG_SP, stack)
             cpu.reg_write(UC_ARM_REG_R0, scratch if evf else widget)
@@ -216,6 +324,8 @@ class CardLoadTests(unittest.TestCase):
             cpu.emu_start(entry | 1, end, count=3_000_000 if evf else 8_000_000)
             self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), end)
             self.assertEqual(cpu.reg_read(UC_ARM_REG_SP), stack)
+            if cached:
+                self.assertLess(canvas_reads, 20000)
 
         execute(0x102F57AE)  # Native output dispatch and horizon registration.
         self.assertEqual(cpu.mem_read(0xA18293E4, 1)[0], 3 if evf else 1)
@@ -232,7 +342,13 @@ class CardLoadTests(unittest.TestCase):
             angles = struct.pack("<3i", roll << 16, pitch << 16, 0)
             calls.clear()
             execute(0x104663A2)
-            self.assertEqual(calls, setup + [read_pose, read_direction, sync, buffer] + publish + [dirty])
+            prefix = setup + [read_pose, read_direction, sync, buffer]
+            if cached:
+                self.assertEqual(calls[:len(prefix)], prefix)
+                self.assertEqual(calls[-1], dirty)
+                self.assertEqual(set(calls[len(prefix):-1]), {clean})
+            else:
+                self.assertEqual(calls, prefix + publish + [dirty])
             self.assertEqual(cpu.mem_read(hud, 4), hud_pixel)
             frames.append(bytes(cpu.mem_read(framebuffer, frame_size)))
 
@@ -241,7 +357,11 @@ class CardLoadTests(unittest.TestCase):
         self.assertNotEqual(cpu.mem_read(framebuffer, frame_size), blank)
         calls.clear()
         execute(0x10465C34)
-        self.assertEqual(calls, setup + [sync, buffer] + publish)
+        if cached:
+            self.assertEqual(calls[:3], setup + [sync, buffer])
+            self.assertEqual(set(calls[3:]), {clean})
+        else:
+            self.assertEqual(calls, setup + [sync, buffer] + publish)
         self.assertEqual(cpu.mem_read(framebuffer, frame_size), blank)
 
         cpu.mem_write(0xA201D65A, b"\x01")
@@ -251,7 +371,37 @@ class CardLoadTests(unittest.TestCase):
         self.assertEqual(cpu.mem_read(framebuffer, frame_size), blank)
         return frames, blank
 
+    def test_cached_heap_relocation_and_sparse_horizon(self):
+        if self.report['abi'] != 6:
+            self.skipTest('requires the ABI 6 cached module build')
+        for address in (0xA3000120, 0xA8007850):
+            with self.subTest(address=hex(address)):
+                state, _, _, calls = self.run_load(self.app, config=bytearray(default_settings_file()),
+                                                    allocation=address)
+                self.assertEqual(state, loader.ACTIVE)
+                self.assertEqual(calls, ['open', 'read', 'close', 'allocate'])
+                self.assertEqual(struct.unpack('<4h', self.histogram_rect), (466, 296, 628, 378))
+                self.assertEqual(self.relocated_image[0], (address + 0xffff) & ~0xffff)
+                for output in (False, True):
+                    frames, blank = self.horizon_frames(loader.ACTIVE, evf=output)
+                    self.assertEqual(len(set(frames[:3])), 3)
+                    self.assertTrue(all(frame != blank for frame in frames[:3]))
+                    self.assertEqual(frames[3], blank)
+        state, _, _, calls = self.run_load(self.app, allocation=0)
+        self.assertEqual((state, calls), (loader.READY, ['open', 'read', 'close', 'allocate']))
+        self.assertEqual(struct.unpack('<4h', self.histogram_rect), (475, 269, 675, 370))
+        state, _, _, calls = self.run_load(self.app, bad_ram=True)
+        self.assertEqual((state, calls), (loader.READY, ['open', 'read', 'close', 'allocate', 'free']))
+        self.assertEqual(struct.unpack('<4h', self.histogram_rect), (475, 269, 675, 370))
+        broken = bytearray(self.app[:-32])
+        end = 64 + struct.unpack_from('<I', broken, 8)[0]
+        struct.pack_into('<I', broken, end, 64)
+        state, _, _, calls = self.run_load(bytes(broken) + hashlib.sha256(broken).digest())
+        self.assertEqual((state, calls), (loader.READY, ['open', 'read', 'close']))
+
     def test_horizon_draws_and_clears_without_module_memory(self):
+        if self.report['abi'] == 6:
+            self.skipTest('requires the ABI 5 resident Type A renderer')
         # Leaving the card memory unmapped also catches accidental dependency on
         # its renderer after the loader has entered the ACTIVE state.
         frames, blank = self.horizon_frames(loader.READY)
@@ -261,8 +411,12 @@ class CardLoadTests(unittest.TestCase):
         self.assertEqual(frames[3], blank)
 
     def test_evf_uses_native_primary_canvas_at_viewfinder_resolution(self):
-        evf, _ = self.horizon_frames(loader.READY, evf=True)
-        lcd, _ = self.horizon_frames(loader.READY)
+        state = loader.READY
+        if self.report['abi'] == 6:
+            self.assertEqual(self.run_load(self.app)[0], loader.ACTIVE)
+            state = loader.ACTIVE
+        evf, _ = self.horizon_frames(state, evf=True)
+        lcd, _ = self.horizon_frames(state)
         for evf_frame, lcd_frame in zip(evf, lcd, strict=True):
             offset = 280 * 4
             center = b"".join(
@@ -285,11 +439,19 @@ class CardLoadTests(unittest.TestCase):
         cpu.mem_write(ram, self.main[scatter - BASE:scatter - BASE + length])
         cpu.mem_map(stop, 0x3000)
         cpu.mem_map(0xA201D000, 0x2000)
+        cpu.mem_map(0xA24E1000, 0x1000)
+        self.activate_cached_image(cpu, state_mapped=True)
+        if self.report['abi'] >= 6:
+            cpu.mem_write(0xA18273DE, self.histogram_rect)
 
         counts = [0] * 256
         counts[0], counts[3], counts[255] = 40, 1, 200
         cpu.mem_write(0xA201DF88, struct.pack("<256I", *counts))
         draws, published = [], []
+        canvas = 0x30000000
+        display_size = stop + 0x2000
+        cpu.mem_write(0xA1821374, struct.pack("<I", 7))
+        cpu.mem_write(display_size, struct.pack("<HH", 720, 480))
         scale = 100
 
         def native(cpu, pc, _, _data):
@@ -302,41 +464,54 @@ class CardLoadTests(unittest.TestCase):
                 cpu.reg_write(UC_ARM_REG_R0, scale)
             elif pc in (0x102F14C2, 0x102F7AD0):
                 draws.append((second, struct.unpack("<4h", cpu.mem_read(first, 8))))
+            elif pc == 0x103FA36A:
+                self.assertEqual(first, 0)
+                cpu.reg_write(UC_ARM_REG_R0, display_size)
+            elif pc == 0x101E3DDE:
+                self.assertEqual(first, 7)
+                cpu.reg_write(UC_ARM_REG_R0, canvas)
+            elif pc == 0x101E3E2A:
+                self.assertEqual(first, canvas)
+                cpu.reg_write(UC_ARM_REG_R0, 1)
+            elif pc == 0x101E9FAC:
+                published.append((first, second))
             else:
                 published.append(first)
             cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
 
-        for address in (0x10170AD4, 0x103EA09E, 0x102F14C2, 0x102F7AD0, 0x103FCB46):
+        for address in (0x10170AD4, 0x103EA09E, 0x102F14C2, 0x102F7AD0, 0x103FCB46,
+                        0x103FA36A, 0x101E3DDE, 0x101E3E2A, 0x101E9FAC):
             cpu.hook_add(UC_HOOK_CODE, native, begin=address, end=address)
 
-        def draw(output, active=True):
+        def draw(output, active=True, *, page=2, expected_publish=None):
             draws.clear()
             published.clear()
             cpu.mem_write(0xA18237C6, bytes([output]))
+            cpu.mem_write(0xA201D65A, bytes([page]))
             cpu.mem_write(widget + 0x28, struct.pack("<I", active))
             cpu.reg_write(UC_ARM_REG_SP, stop + 0x2800)
             cpu.reg_write(UC_ARM_REG_R0, widget)
             cpu.reg_write(UC_ARM_REG_LR, stop | 1)
             cpu.emu_start(0x102F1545, stop, count=12000)
             self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), stop)
-            self.assertEqual(published, [int(output == 1)])
+            self.assertEqual(published, [int(output == 1) if expected_publish is None else expected_publish])
 
         draw(0)
-        self.assertEqual(draws[:4], [(0x2ED, (466, 254, 162, 82)),
-                                    (0x2D3, (507, 254, 1, 82)),
-                                    (0x2D3, (547, 254, 1, 82)),
-                                    (0x2D3, (587, 254, 1, 82))])
+        self.assertEqual(draws[:4], [(0x2F2, (466, 296, 162, 82)),
+                                    (0x2D3, (507, 296, 1, 82)),
+                                    (0x2D3, (547, 296, 1, 82)),
+                                    (0x2D3, (587, 296, 1, 82))])
         self.assertEqual([rect for ink, rect in draws if ink == 1],
-                         [(467, 303, 2, 32), (469, 334, 2, 1), (625, 255, 2, 80)])
-        self.assertEqual(draws[-4:], [(0x2D3, (466, 254, 162, 1)),
-                                     (0x2D3, (466, 335, 162, 1)),
-                                     (0x2D3, (466, 255, 1, 80)),
-                                     (0x2D3, (627, 255, 1, 80))])
+                         [(467, 345, 2, 32), (469, 376, 2, 1), (625, 297, 2, 80)])
+        self.assertEqual(draws[-4:], [(0x2D3, (466, 296, 162, 1)),
+                                     (0x2D3, (466, 377, 162, 1)),
+                                     (0x2D3, (466, 297, 1, 80)),
+                                     (0x2D3, (627, 297, 1, 80))])
         scale = 0
         draw(0)
         self.assertEqual(len(draws), 8)
         draw(0, active=False)
-        self.assertEqual(draws, [(0x2EB, (466, 254, 628, 336))])
+        self.assertEqual(draws, [(0x2EB, (466, 296, 628, 378))])
 
         scale = 100
         for output, bounds, ink in ((1, (617, 316, 200, 101), 1),
@@ -349,6 +524,37 @@ class CardLoadTests(unittest.TestCase):
                                  [(x, y + 61, 2, 40), (x + 2, y + 100, 2, 1),
                                   (x + width - 2, y, 2, height)])
 
+        if self.report['abi'] >= 6:
+            start = (296 * 720 + 466) * 4 & ~63
+            end = ((377 * 720 + 628) * 4 + 63) & ~63
+            chart_publish = (canvas + start, end - start)
+            draw(0, page=3, expected_publish=chart_publish)
+            self.assertEqual([rect for color, rect in draws if color == 1],
+                             [(467, 345, 4, 32), (623, 297, 4, 80)])
+            self.assertEqual(len(draws), 10)
+            # Incompatible canvas dimensions retain the native publisher.
+            cpu.mem_write(display_size, struct.pack("<HH", 1280, 960))
+            draw(0, page=3)
+            cpu.mem_write(display_size, struct.pack("<HH", 720, 480))
+            dense = [0] * 256
+            for column in range(80):
+                for index in range(column * 256 // 80, (column + 1) * 256 // 80):
+                    dense[index] = 2 + (column % 2) * 40 + column // 2
+            cpu.mem_write(0xA201DF88, struct.pack("<256I", *dense))
+            draw(0)
+            self.assertEqual(len([rect for color, rect in draws if color == 1]), 80)
+            draw(0, page=3, expected_publish=chart_publish)
+            self.assertLessEqual(len([rect for color, rect in draws if color == 1]), 40)
+            cpu.mem_write(0xA201DF88, struct.pack('<256I', *([20] * 256)))
+            draw(0)
+            self.assertEqual([rect for color, rect in draws if color == 1], [(467, 361, 160, 16)])
+            cpu.mem_write(loader.STATE, struct.pack('<I', loader.READY))
+            cpu.mem_unmap(self.relocated_image[0], (len(self.relocated_image[1]) + 4095) & ~4095)
+            cpu.mem_write(0xA18273DE, self.main[scatter - BASE + 0x273DE:scatter - BASE + 0x273E6])
+            draw(0)
+            self.assertEqual(draws[0], (0x2F2, (475, 269, 200, 101)))
+            self.assertEqual(len([rect for color, rect in draws if color == 1]), 100)
+
     def test_photo_disp_selection_survives_lcd_evf_switch(self):
         from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB
         from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_SP
@@ -357,9 +563,13 @@ class CardLoadTests(unittest.TestCase):
         cpu.mem_map(BASE, 0x2000000)
         cpu.mem_write(BASE, self.main)
         stop = 0x20000000
-        for address in (stop, 0xA181C000, 0xA1823000, 0xA1829000, loader.STATE & ~4095,
-                        0xA18E8000, 0xA201D000, 0xA24E1000, 0xA24F1000, 0xA24F6000,
-                        0xA2900000, WORKSPACE & ~4095):
+        self.activate_cached_image(cpu)
+        if self.report['abi'] < 6:
+            for address in (loader.STATE & ~4095, WORKSPACE & ~4095):
+                cpu.mem_map(address, 4096)
+        for address in (stop, 0xA181C000, 0xA1815000, 0xA1823000, 0xA1827000, 0xA1829000,
+                        0xA18E8000, 0xA201D000, 0xA201F000, 0xA24E1000, 0xA24F1000, 0xA24F6000,
+                        0xA2900000):
             cpu.mem_map(address, 4096)
         output, mode, movie, page = 0xA18237C6, 0xA18293E4, 0xA24E1E00, 0xA201D65A
         output_mask, shared_setting, old_evf_setting = 0xA181C764, 0xA24F6BCC, 0xA24F6BD0
@@ -377,14 +587,16 @@ class CardLoadTests(unittest.TestCase):
         for address in (0x10170944, 0x1017093E, 0x1007013A, 0x10070056,
                         0x1007007A, 0x1007017A, 0x10091EAC, 0x101BAA60,
                         0x1030D50C, 0x103EB7C4, 0x103EBB42,
-                        0x103EA09E, 0x103681A4, 0x10367C5A):
+                        0x103EA09E, 0x103681A4, 0x10367C5A, 0x103ED03C, 0x10369214, 0x10369248):
             cpu.hook_add(UC_HOOK_CODE, native, begin=address, end=address)
 
-        def call(entry):
+        def call(entry, arg=0):
             cpu.reg_write(UC_ARM_REG_SP, stop + 0xFF0)
             cpu.reg_write(UC_ARM_REG_LR, stop | 1)
+            cpu.reg_write(UC_ARM_REG_R0, arg)
             cpu.emu_start(entry | 1, stop, count=5000)
             self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), stop)
+            return cpu.reg_read(UC_ARM_REG_R0)
 
         def select(target):
             cpu.mem_write(output_mask, struct.pack("<I", 1 << target))
@@ -393,13 +605,26 @@ class CardLoadTests(unittest.TestCase):
             call(0x10368F5A)  # Native reload of the current DISP preference.
             return cpu.mem_read(page, 1)[0]
 
-        self.assertEqual(select(2), 0)
+        self.assertEqual(select(0), 3)
+        self.assertEqual(select(2), 3)
         self.assertEqual(cpu.mem_read(shared_setting, 4), struct.pack("<I", 3))
-        for index, expected in enumerate((0, 1, 2, 3, 5)):
-            self.assertEqual(select(2 if index % 2 else 0), expected)
-            call(0x1037061C)  # Native DISP key handler and property write.
+
+        # Every journaled page is restored, including the card-only page 5.
+        for value in (0, 1, 2, 3, 5):
+            cpu.mem_write(shared_setting, struct.pack("<I", value))
+            self.assertEqual(select(0), value)
+        cpu.mem_write(shared_setting, struct.pack("<I", 4))
         self.assertEqual(select(0), 4)
         self.assertEqual(select(2), 0)  # LCD-only info screen maps to detailed live view.
+
+        # The restored combined page still cycles into the card horizon page.
+        cpu.mem_write(shared_setting, struct.pack("<I", 3))
+        self.assertEqual(select(0), 3)
+        call(0x1037061C)  # Native DISP key handler and property write.
+        self.assertEqual(select(0), 5)
+        call(0x1037061C)
+        self.assertEqual(select(0), 4)
+        self.assertEqual(select(2), 0)
         self.assertEqual(select(0), 4)
         self.assertEqual(select(2), 0)
         call(0x1037061C)
@@ -415,6 +640,85 @@ class CardLoadTests(unittest.TestCase):
         cpu.mem_write(movie, struct.pack("<I", 1))
         call(0x103673AC)
         self.assertEqual(cpu.reg_read(UC_ARM_REG_R0), 0x2F18)
+
+        if self.report['abi'] < 6:
+            return
+
+        scatter, ram, _, _ = SCATTER
+        widget = 0xA1827404
+        stock_widget = self.main[scatter + widget - ram - BASE:scatter + widget - ram - BASE + 48]
+        active_widget = bytes(self.loader_cpu.mem_read(widget, 48))
+        widget_state, = struct.unpack_from("<I", stock_widget, 44)
+        cpu.mem_write(movie, bytes(4))
+        cpu.mem_write(old_evf_setting, struct.pack("<I", 1))
+        cpu.mem_write(0xA201D318, b"\x01")  # Fresh ISP histogram sample.
+        cpu.mem_write(0xA1815CDC, b"\x09")  # Photo live view.
+
+        def switch(target):
+            call(0x103FED9E, 1 << target)  # Native LCD/EVF output-mask change.
+            cpu.mem_write(output, bytes([target]))
+            call(0x10368F5A)
+            return cpu.mem_read(page, 1)[0]
+
+        for active, descriptor in ((True, active_widget), (False, stock_widget)):
+            if not active:
+                cpu.mem_write(loader.STATE, struct.pack("<I", loader.READY))
+                cpu.mem_unmap(self.relocated_image[0], (len(self.relocated_image[1]) + 4095) & ~4095)
+            cpu.mem_write(widget, descriptor)
+            lcd_cycle = (0, 1, 2, 3, 5, 4) if active else (0, 1, 2, 3, 4)
+            evf_cycle = lcd_cycle[:-1]
+            for target, cycle in ((0, lcd_cycle), (2, evf_cycle)):
+                cpu.mem_write(shared_setting, bytes(4))
+                for current, following in zip(cycle, cycle[1:] + cycle[:1], strict=True):
+                    with self.subTest(active=active, output=target, page=current):
+                        # Check the other output before each DISP press, and return
+                        # with the GUI registration still belonging to that other output.
+                        other = 2 - target
+                        cpu.mem_write(mode, bytes([other + 1]))
+                        self.assertEqual(switch(other), 0 if other == 2 and current == 4 else current)
+                        self.assertEqual(switch(target), current)
+                        self.assertEqual(cpu.mem_read(shared_setting, 4), struct.pack("<I", current))
+                        show_histogram = current == 2 or (active and current == 3)
+                        self.assertEqual(call(0x103EBB6C), show_histogram)
+                        call(0x1036D57C)
+                        self.assertEqual(cpu.mem_read(widget_state + 1, 1)[0], show_histogram)
+                        call(0x1037061C)
+                        self.assertEqual(cpu.mem_read(page, 1)[0], following)
+                        self.assertEqual(cpu.mem_read(shared_setting, 4), struct.pack("<I", following))
+                        self.assertEqual(cpu.mem_read(old_evf_setting, 4), struct.pack("<I", 1))
+
+            cpu.mem_write(shared_setting, struct.pack("<I", 4))
+            self.assertEqual(switch(2), 0)
+            call(0x1037061C)
+            self.assertEqual(switch(0), 1)
+
+            for previous, target, initial, following in ((0, 2, 4, 1), (2, 0, 0, 0)):
+                cpu.mem_write(shared_setting, struct.pack("<I", 4))
+                self.assertEqual(switch(previous), initial)
+                # Input can arrive after the physical output changes and before
+                # the live-view snapshot has been refreshed for that output.
+                call(0x103FED9E, 1 << target)
+                call(0x1037061C)
+                self.assertEqual(cpu.mem_read(page, 1)[0], following)
+                self.assertEqual(switch(previous), following)
+
+            for target in (0, 2):
+                # Nikon skips the standalone histogram when live-view
+                # settings are disabled. The EVF and LCD take the same step.
+                cpu.mem_write(0xA24F1828, bytes(4))
+                cpu.mem_write(shared_setting, struct.pack("<I", 1))
+                self.assertEqual(switch(target), 1)
+                call(0x1037061C)
+                self.assertEqual(cpu.mem_read(page, 1)[0], 3)
+                self.assertEqual(call(0x103EBB6C), 0)
+                call(0x1036D57C)
+                self.assertEqual(cpu.mem_read(widget_state + 1, 1)[0], 0)
+            cpu.mem_write(0xA24F1828, struct.pack("<I", 1))
+
+        cpu.mem_write(shared_setting, struct.pack("<I", 5))
+        self.assertEqual(switch(0), 3)
+        self.assertEqual(switch(2), 3)
+        self.assertEqual(cpu.mem_read(shared_setting, 4), struct.pack("<I", 5))
 
     def test_card_settings_survive_fresh_load_and_partial_write(self):
         data = bytearray(default_settings_file())
@@ -472,23 +776,35 @@ class CardLoadTests(unittest.TestCase):
             UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2,
             UC_ARM_REG_R3, UC_ARM_REG_SP,
         )
+        from z7_extensions.features import firmware_menu_z7 as firmware
         from z7_extensions.features import iso_double_click_menu_z7 as menu
         from z7_extensions.features import wide_area_af_z7 as wide
 
         cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
         cpu.mem_map(BASE, 0x2000000)
         cpu.mem_write(BASE, self.main)
-        cpu.mem_map(MODULE, (MAX_FILE + 4096) & ~4095)
-        cpu.mem_write(MODULE, self.app)
+        delta = self.activate_cached_image(cpu)
+        if not delta:
+            cpu.mem_map(MODULE, (MAX_FILE + 4096) & ~4095)
+            cpu.mem_write(MODULE, self.app)
         stop, length, string = 0x20000000, 0x20000004, 0x20000008
         cpu.mem_map(stop, 4096)
         cpu.reg_write(UC_ARM_REG_SP, stop + 0xFF0)
         features = self.report["features"]
+        firmware_menu = features.get("firmware_menu")
         f9 = features["af_on_af_c"]["menu"]
-        lookup = int(f9["label_lookup"], 16)
-        for resource, expected in ((wide.TITLE, "宽区域AF侦测"), (menu.AF_LABEL, "自定义AF-ON功能"),
-                                   (menu.AF_MODE_LABEL, "AF-S切换为AF-C"),
-                                   (menu.AF_CENTER_LABEL, "切换为中央单点对焦")):
+        lookup = int(f9["label_lookup"], 16) + delta
+        labels = [(wide.TITLE, "宽区域AF侦测"), (menu.AF_LABEL, "自定义AF-ON功能"),
+                  (menu.AF_MODE_LABEL, "AF-S切换为AF-C"), (menu.AF_CENTER_LABEL, "切换为中央单点对焦")]
+        if firmware_menu:
+            labels.extend(((firmware.LABEL, "WonderLantern设置"), (firmware.TITLE, "WonderLantern设置"),
+                           (firmware.GRID_LABEL, "取景网格类型"), (firmware.GRID_OFF_LABEL, "关闭"),
+                           (firmware.NOTICE_LABEL, "项目声明"),
+                           (firmware.NOTICE_MESSAGE, "本软件为开源项目，项目地址"),
+                           (firmware.NOTICE_URL_PREFIX, "https://github.com/WonderLantern/"),
+                           (firmware.NOTICE_URL_REPO, "Wonder-Lantern-z7"),
+                           (firmware.NOTICE_VERSION, "固件版本：v2.1.1-alpha")))
+        for resource, expected in labels:
             for register, value in ((UC_ARM_REG_R0, 8), (UC_ARM_REG_R1, resource),
                                     (UC_ARM_REG_R2, string), (UC_ARM_REG_R3, length), (UC_ARM_REG_LR, stop | 1)):
                 cpu.reg_write(register, value)
@@ -509,18 +825,21 @@ class CardLoadTests(unittest.TestCase):
 
         for address in (0x10405F00, 0x10404CD8):
             cpu.hook_add(UC_HOOK_CODE, native, begin=address, end=address)
-        preference = int(f9["preference"], 16)
+        preference = int(f9["preference"], 16) + delta
         for marker in (0xc76d, 0xc76e, 0):
             cpu.mem_write(preference, struct.pack("<I", marker))
             cpu.reg_write(UC_ARM_REG_LR, stop | 1)
-            cpu.emu_start(int(f9["open"], 16) | 1, stop, count=500)
+            cpu.emu_start((int(f9["open"], 16) + delta) | 1, stop, count=500)
         self.assertEqual(selected, f9["control_ids"])
 
-        cpu.mem_map(loader.STATE & ~4095, 4096)
+        if not delta:
+            cpu.mem_map(loader.STATE & ~4095, 4096)
         cpu.mem_write(loader.STATE, struct.pack("<I", loader.ACTIVE))
         scatter, ram, _, _ = SCATTER
         callbacks = struct.unpack("<I", cpu.mem_read(scatter + 0xA18367FC - ram + 16, 4))[0]
         render = struct.unpack("<I", cpu.mem_read(callbacks + 16, 4))[0]
+        if firmware_menu:
+            render = (int(firmware_menu["render"], 16) + delta) | 1
         widget, number, status = stop + 0x100, stop + 0x200, stop + 0x300
         resources = []
         control = wide.CONTROL
@@ -537,7 +856,7 @@ class CardLoadTests(unittest.TestCase):
             cpu.reg_write(UC_ARM_REG_R0, result)
             cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
 
-        for address in (0x104ECF14, 0x10402B96, 0x103FCF5C, 0x103FB344):
+        for address in (0x104ECF14, 0x10402B96, 0x103FCF5C, 0x103FB344, 0x103FB314):
             cpu.hook_add(UC_HOOK_CODE, draw, begin=address, end=address)
 
         def render_row():
@@ -548,13 +867,21 @@ class CardLoadTests(unittest.TestCase):
             self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), stop)
 
         render_row()
-        self.assertEqual(resources, [(number, wide.BADGE), (status, 0xD1)])
-        self.assertEqual(struct.unpack("<I", cpu.mem_read(number + 0x38, 4))[0], wide.GROUP_STYLE)
+        if firmware_menu:
+            bitmap_first = firmware_menu["bitmap_first"]
+            self.assertEqual(resources, [(number, bitmap_first + 5), (status, 0xD1)])
+            self.assertEqual(struct.unpack("<I", cpu.mem_read(number + 0x38, 4))[0], 0x1C)
+        else:
+            self.assertEqual(resources, [(number, wide.BADGE), (status, 0xD1)])
+            self.assertEqual(struct.unpack("<I", cpu.mem_read(number + 0x38, 4))[0], wide.GROUP_STYLE)
         control = menu.AF_CONTROL
         for marker, resource in ((0xc76d, 0xD7), (0xc76e, 0xD7), (0, 0xD1)):
             cpu.mem_write(preference, struct.pack("<I", marker))
             render_row()
-            self.assertEqual(resources, [(number, menu.AF_BADGE), (status, resource)])
+            badge = bitmap_first + 4 if firmware_menu else menu.AF_BADGE
+            if firmware_menu:
+                badge += len(firmware_menu["rows"]) if marker else 0
+            self.assertEqual(resources, [(number, badge), (status, resource)])
 
     def test_f9_center_uses_the_native_point_and_restores_the_previous_area(self):
         from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB
@@ -566,16 +893,18 @@ class CardLoadTests(unittest.TestCase):
         cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
         cpu.mem_map(BASE, 0x2000000)
         cpu.mem_write(BASE, self.main)
-        cpu.mem_map(MODULE, (MAX_FILE + 4096) & ~4095)
-        cpu.mem_write(MODULE, self.app)
         cpu.mem_map(af.STATE & ~4095, 4096)
         cpu.mem_map(loader.STATE & ~4095, 4096)
+        delta = self.activate_cached_image(cpu, state_mapped=True)
+        if not delta:
+            cpu.mem_map(MODULE, (MAX_FILE + 4096) & ~4095)
+            cpu.mem_write(MODULE, self.app)
         cpu.mem_write(loader.STATE, struct.pack("<I", loader.ACTIVE))
         stop, report = 0x20000000, 0x20000100
         cpu.mem_map(stop, 4096)
         cpu.reg_write(UC_ARM_REG_SP, stop + 0xFF0)
         feature = self.report["features"]["af_on_af_c"]
-        cpu.mem_write(int(feature["menu"]["preference"], 16), struct.pack("<I", af.CENTER_MARKER))
+        cpu.mem_write(int(feature["menu"]["preference"], 16) + delta, struct.pack("<I", af.CENTER_MARKER))
         properties = {af.FOCUS_AREA: 6}
         events = []
         movie = 0
@@ -607,7 +936,7 @@ class CardLoadTests(unittest.TestCase):
             cpu.mem_write(report + af.AF_ON_PRESSED, struct.pack("<I", af.AF_ON_MASK if pressed else 0))
             cpu.reg_write(UC_ARM_REG_R0, report)
             cpu.reg_write(UC_ARM_REG_LR, stop | 1)
-            cpu.emu_start(int(feature["handler"], 16) | 1, stop, count=500)
+            cpu.emu_start((int(feature["handler"], 16) + delta) | 1, stop, count=500)
             self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), stop)
 
         def move(command):
@@ -617,21 +946,29 @@ class CardLoadTests(unittest.TestCase):
             self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), 0x101674D2)
             return cpu.reg_read(UC_ARM_REG_R0)
 
-        for mode, target in ((af.AF_S, af.PINPOINT), (af.AF_C, af.SINGLE_POINT)):
+        for mode in (af.AF_S, af.AF_C):
             properties[af.FOCUS_MODE] = mode
             events.clear()
             button(True, True)
             button(True, False)
-            self.assertEqual(events, [target, "center"])
-            self.assertEqual(properties[af.FOCUS_AREA], target)
+            self.assertEqual(events, [af.SINGLE_POINT, "center"])
+            self.assertEqual(properties[af.FOCUS_AREA], af.SINGLE_POINT)
             self.assertEqual([move(command) for command in (0, 2, 3, 4)], [0, 4, 4, 4])
             fail_restore = True
             button(False, False)
             self.assertEqual(move(3), 3)
-            self.assertEqual(properties[af.FOCUS_AREA], target)
+            self.assertEqual(properties[af.FOCUS_AREA], af.SINGLE_POINT)
             fail_restore = False
             button(False, False)
             self.assertEqual(properties[af.FOCUS_AREA], 6)
+        properties[af.FOCUS_MODE] = af.AF_S
+        properties[af.FOCUS_AREA] = 0  # Stock pinpoint AF.
+        events.clear()
+        button(True, True)
+        self.assertEqual(events, [af.SINGLE_POINT, "center"])
+        button(False, False)
+        self.assertEqual(properties[af.FOCUS_AREA], 0)
+
         events.clear()
         movie = 1
         button(True, True)
@@ -648,12 +985,14 @@ class CardLoadTests(unittest.TestCase):
         cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
         cpu.mem_map(BASE, 0x2000000)
         cpu.mem_write(BASE, self.main)
-        cpu.mem_map(MODULE, (MAX_FILE + 4096) & ~4095)
-        cpu.mem_write(MODULE, self.app)
         cpu.mem_map(loader.STATE & ~4095, 4096)
+        delta = self.activate_cached_image(cpu, state_mapped=True)
+        if not delta:
+            cpu.mem_map(MODULE, (MAX_FILE + 4096) & ~4095)
+            cpu.mem_write(MODULE, self.app)
         cpu.mem_map(0x20000000, 4096)
         feature = self.report["features"]["wide_area_af"]
-        preference = int(feature["menu"]["preference"], 16)
+        preference = int(feature["menu"]["preference"], 16) + delta
         decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
         for state, toggle, enter_card in ((loader.READY, 1, False),
                                           (loader.ACTIVE, 0, False),
@@ -662,7 +1001,7 @@ class CardLoadTests(unittest.TestCase):
             cpu.mem_write(preference, struct.pack("<I", toggle))
             for name, site, _ in wide.SITES:
                 with self.subTest(state=state, toggle=toggle, hook=name):
-                    entry = int(feature["functions"][name], 16)
+                    entry = int(feature["functions"][name], 16) + delta
                     veneer = int(self.report["loader_functions"][f"dispatch_{site:08x}"], 16)
                     # Locate the inactive/off path at the stock APSR restore.
                     ops = decoder.disasm(cpu.mem_read(veneer, 120), veneer)
@@ -697,6 +1036,61 @@ class CardLoadTests(unittest.TestCase):
                 self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), end)
                 self.assertEqual(cpu.reg_read(UC_ARM_REG_SP), 0x20000FF0)
 
+    def test_fx_image_area_publishes_capable_and_restores_stock(self):
+        from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB
+        from unicorn.arm_const import (
+            UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R4,
+            UC_ARM_REG_R6, UC_ARM_REG_R7, UC_ARM_REG_R8, UC_ARM_REG_SP,
+        )
+        from z7_extensions.features import fx_image_area_z7 as fx
+
+        feature = self.report["features"].get("fx_image_area")
+        if feature is None:
+            self.skipTest("build without --fx-image-area")
+
+        cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        cpu.mem_map(BASE, 0x2000000)
+        cpu.mem_write(BASE, self.main)
+        cpu.mem_map(loader.STATE & ~4095, 4096)
+        delta = self.activate_cached_image(cpu, state_mapped=True)
+        if not delta:
+            cpu.mem_map(MODULE, (MAX_FILE + 4096) & ~4095)
+            cpu.mem_write(MODULE, self.app)
+        cpu.mem_map(0x20000000, 0x11000)
+        cell = 0x21000000
+        cpu.mem_map(cell, 4096)
+        end, frame = 0x20000000, 0x20000020
+        published = []
+
+        def native(uc, address, size, _):
+            self.assertEqual(address, fx.PUBLISH)
+            published.append((uc.reg_read(UC_ARM_REG_R0), uc.reg_read(UC_ARM_REG_R1)))
+            uc.reg_write(UC_ARM_REG_R0, 0)
+            uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+
+        cpu.hook_add(UC_HOOK_CODE, native, begin=fx.PUBLISH, end=fx.PUBLISH)
+        # Without the module the resident dispatch replays the stock window and
+        # publishes the DX-lens value; with the module every lens stays FX-capable.
+        for state, value in ((loader.READY, 0), (loader.ACTIVE, 1)):
+            with self.subTest(state=state):
+                published.clear()
+                cpu.mem_write(loader.STATE, struct.pack("<I", state))
+                # The stock epilogue at the resume point pops {r2-r8, pc}.
+                cpu.mem_write(frame, struct.pack("<8I", 0x11, 0x12, 0x13, 0x14,
+                                                 0x15, 0x16, 0x17, end | 1))
+                cpu.reg_write(UC_ARM_REG_SP, frame)
+                cpu.reg_write(UC_ARM_REG_LR, end | 1)
+                cpu.reg_write(UC_ARM_REG_R4, fx.PROPERTY)
+                cpu.reg_write(UC_ARM_REG_R7, 0)  # stock would publish the DX value
+                cpu.reg_write(UC_ARM_REG_R8, cell)
+                cpu.reg_write(UC_ARM_REG_R6, 0x5A)
+                cpu.emu_start(fx.SITE | 1, end, count=256)
+                self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), end)
+                self.assertEqual(cpu.reg_read(UC_ARM_REG_SP), frame + 32)
+                self.assertEqual(published, [(fx.PROPERTY, value)])
+                self.assertEqual(cpu.mem_read(cell, 4), struct.pack("<I", fx.PROPERTY))
+                self.assertEqual(cpu.reg_read(UC_ARM_REG_R0), 0x5A)
+
     def test_wide_area_subjects_use_stock_focus_box_rendering(self):
         from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB
         from unicorn.arm_const import (
@@ -708,15 +1102,18 @@ class CardLoadTests(unittest.TestCase):
         stop, stack = 0x20000000, 0x2000FFF0
         source, scatter, length, _ = SCATTER
         for address, size in (
-            (BASE, 0x2000000), (MODULE, 0x10000), (stop, 0x10000),
+            (BASE, 0x2000000), (stop, 0x10000),
             (scatter, (length + 4095) & ~4095), (0xA1F96000, 0x5000),
             (0xA2363000, 0x1000), (0xA2367000, 0x5000), (0xA2382000, 0x1000),
             (0xA24F1000, 0x1000), (0xA24F3000, 0x1000),
         ):
             cpu.mem_map(address, size)
         cpu.mem_write(BASE, self.main)
-        cpu.mem_write(MODULE, self.app)
         cpu.mem_write(scatter, self.main[source - BASE:source - BASE + length])
+        delta = self.activate_cached_image(cpu, state_mapped=True)
+        if not delta:
+            cpu.mem_map(MODULE, 0x10000)
+            cpu.mem_write(MODULE, self.app)
 
         def put(address, fmt, *values):
             cpu.mem_write(address, struct.pack("<" + fmt, *values))
@@ -729,7 +1126,7 @@ class CardLoadTests(unittest.TestCase):
         frame, frame_state, callbacks = 0x20001000, 0x20002000, 0x20007000
         af_area, a4_mode, detector = 0xA24F3D60, 0xA24F1784, 0xA236960C
         native_display, visible_overlay = 0xA181B7D8, 0xA1F97604
-        pref = int(self.report["features"]["wide_area_af"]["menu"]["preference"], 16)
+        pref = int(self.report["features"]["wide_area_af"]["menu"]["preference"], 16) + delta
         events, boxes, strokes, retained = [], [], [], []
 
         def submit(_context, _screen, style):
@@ -906,7 +1303,8 @@ class CardLoadTests(unittest.TestCase):
             with self.subTest(data=data):
                 before = bytes(data) if data is not None else None
                 self.run_load(self.app, config=data)
-                self.assertEqual(self.restored_preferences, (0, 0, 0, 0, 0))
+                default = int("firmware_menu" in self.report["features"])
+                self.assertEqual(self.restored_preferences, (default, 0, 0, 0, 0))
                 if data is not None:
                     self.run_load(self.app, config=data, changes=(2, 0xb2, 0, 0, 0))
                     self.assertEqual(data, before)
@@ -914,7 +1312,10 @@ class CardLoadTests(unittest.TestCase):
     def test_auto_retries_and_stops_when_active(self):
         state, _, _, calls = self.run_load(self.app, auto_times=(100, 599, 600, 1200), fail_app_attempts=1)
         self.assertEqual(state, loader.ACTIVE)
-        self.assertEqual(calls, ["open", "open", "read", "close"])
+        expected = ["open", "open", "read", "close"]
+        if self.report["abi"] == 6:
+            expected.append("allocate")
+        self.assertEqual(calls, expected)
         state, _, _, calls = self.run_load(None, auto_times=tuple(range(0, 6000, 500)))
         self.assertEqual(state, loader.READY)
         self.assertEqual(calls, ["open"] * loader.AUTO_ATTEMPTS)
@@ -922,13 +1323,203 @@ class CardLoadTests(unittest.TestCase):
     def test_valid_module_publishes_data(self):
         state, grid, custom, calls = self.run_load(self.app)
         self.assertEqual(state, loader.ACTIVE)
-        self.assertEqual(grid, int(self.report["features"]["grid"]["metadata"], 16))
-        self.assertEqual(custom, 0x00080038)
-        self.assertEqual(calls, ["open", "read", "close"])
+        expected = ["open", "read", "close"]
+        delta = 0
+        if self.report["abi"] == 6:
+            expected.append("allocate")
+            delta = self.relocated_image[0] - MODULE
+        if "firmware_menu" in self.report["features"]:
+            self.assertEqual((grid, custom), (0xA1871E08, 0x80033))
+            self.assertEqual(self.category_count, 0x80009)
+        else:
+            self.assertEqual(grid, int(self.report["features"]["grid"]["metadata"], 16) + delta)
+            self.assertEqual(custom, 0x00080038)
+        self.assertEqual(calls, expected)
+
+    def test_firmware_menu_grid_choices_survive_reload(self):
+        if "firmware_menu" not in self.report["features"]:
+            self.skipTest("requires the ABI 6 firmware settings category")
+        grid = self.report["features"]["grid"]
+        data = bytearray(default_settings_file())
+        self.run_load(self.app, config=data)
+        self.assertEqual(self.restored_preferences[0], 1)
+        for action, expected in (("thirds", 2), ("center", 4), ("off", 0), ("fourths", 1)):
+            with self.subTest(action=action):
+                self.run_load(self.app, config=data, settings_actions=(int(grid["functions"][action], 16),))
+                self.run_load(self.app, config=data)
+                self.assertEqual(self.restored_preferences[0], expected)
+
+    def test_resident_notice_resolves_without_a_card_module(self):
+        feature = self.report["features"].get("firmware_menu")
+        if not feature:
+            self.skipTest("requires the ABI 6 firmware settings category")
+        from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB
+        from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_SP
+
+        cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        cpu.mem_map(BASE, 0x2000000)
+        cpu.mem_write(BASE, self.main)
+        for address in (loader.STATE & ~4095, WORKSPACE & ~4095, 0x20000000):
+            cpu.mem_map(address, 4096)
+        cpu.mem_write(loader.STATE, struct.pack("<I", loader.READY))
+        stop = 0x20000000
+        objects = iter((stop + 0x100, stop + 0x200))
+
+        def allocate(cpu, _pc, _size, _data):
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_R0), 44)
+            cpu.reg_write(UC_ARM_REG_R0, next(objects))
+            cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
+
+        cpu.hook_add(UC_HOOK_CODE, allocate, begin=loader.ALLOCATE, end=loader.ALLOCATE)
+        for page, rows in ((feature["page"], 1), (feature["notice_page"], 6 if self.report["abi"] == 7 else 5)):
+            with self.subTest(page=page):
+                cpu.reg_write(UC_ARM_REG_SP, stop + 0xFF0)
+                cpu.reg_write(UC_ARM_REG_LR, stop | 1)
+                cpu.reg_write(UC_ARM_REG_R0, 2)
+                cpu.reg_write(UC_ARM_REG_R1, page)
+                cpu.emu_start(0x103FCCC3, stop, count=500)
+                obj = struct.unpack("<11I", cpu.mem_read(cpu.reg_read(UC_ARM_REG_R0), 44))
+                self.assertEqual(obj[0], page << 16 | 2)
+                self.assertTrue(BASE <= obj[10] < BASE + len(self.main))
+                meta = struct.unpack("<7I", cpu.mem_read(obj[10], 28))
+                self.assertEqual(meta[5] & 0xFFFF, rows)
+
+    def test_firmware_menu_badges_resolve_through_the_native_atlas_reader(self):
+        feature = self.report["features"].get("firmware_menu")
+        if not feature or "bitmap_first" not in feature:
+            self.skipTest("requires card-owned firmware menu bitmaps")
+        from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB
+        from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_SP
+
+        cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        cpu.mem_map(BASE, 0x2000000)
+        cpu.mem_write(BASE, self.main)
+        self.activate_cached_image(cpu)
+        atlas = 0x10D0B7C0
+        first = feature["bitmap_first"]
+        cpu.mem_map(0xA180F000, 4096)
+        cpu.mem_write(0xA180F1AC + 0x18, struct.pack("<I", first))
+        cpu.mem_write(0xA180F1AC + 0x28, struct.pack("<I", atlas))
+        stop, resource, descriptor = 0x20000000, 0x20000004, 0x20000008
+        cpu.mem_map(stop, 4096)
+        cpu.reg_write(UC_ARM_REG_SP, stop + 0xFF0)
+        seen = set()
+        # ABI 7 appends AF/control icons and the separate shooting status masks.
+        count = 3 + 2 * len(feature["rows"])
+        af = self.report["features"].get("photo_subject_af")
+        extra = 5 + len(af.get("live_icons", ())) if af else 0
+        self.assertEqual(feature["bitmap_count"], count + extra)
+        for index in (0x593, feature["category_bitmap"], *range(first, first + count)):
+            with self.subTest(resource=index):
+                cpu.mem_write(resource, struct.pack("<I", index))
+                cpu.reg_write(UC_ARM_REG_R0, resource)
+                cpu.reg_write(UC_ARM_REG_R1, descriptor)
+                cpu.reg_write(UC_ARM_REG_LR, stop | 1)
+                cpu.emu_start(0x104BD2F7, stop, count=512)
+                flags, size, _, _, address = struct.unpack("<5I", cpu.mem_read(descriptor, 20))
+                self.assertEqual(flags, 0x100)
+                png = bytes(cpu.mem_read(address, size))
+                self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+                grid_first = feature["grid_bitmap_first"]
+                width = 72 if index >= grid_first else 36
+                self.assertEqual(struct.unpack_from(">IIBB", png, 16), (width, 36, 8, 0))
+                seen.add(png)
+                if index == feature["category_bitmap"]:
+                    self.assertLess(address, BASE + len(self.main))
+        self.assertEqual(len(seen), count + 2)
+
+    def test_firmware_settings_show_native_status_and_star_only_when_changed(self):
+        feature = self.report["features"].get("firmware_menu")
+        if not feature:
+            self.skipTest("requires the ABI 6 firmware settings category")
+        from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB
+        from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1
+        from unicorn.arm_const import UC_ARM_REG_R2, UC_ARM_REG_SP
+
+        cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        cpu.mem_map(BASE, 0x2000000)
+        cpu.mem_write(BASE, self.main)
+        delta = self.activate_cached_image(cpu)
+        stop, page, widgets = 0x20000000, 0x20000100, 0x20000200
+        cpu.mem_map(stop, 4096)
+        positions = {int(control): row for control, row in feature["rows"].items()}
+        rows = len(positions)
+        resources = {}
+
+        def widgets_for_row(row, slot):
+            return widgets + (row * 2 + (slot == 3)) * 64
+
+        def native(cpu, pc, _size, _data):
+            r0, r1, r2 = (cpu.reg_read(reg) for reg in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2))
+            if pc == 0x10402B96:
+                result = positions[r1]
+            elif pc == 0x103FCF5C:
+                self.assertIn(r2, (0, 3))
+                result = widgets_for_row(r1, r2)
+            elif pc == 0x103FB344:
+                resources[r0] = r1
+                result = 0
+            elif pc == 0x103FB314:
+                result = 1
+            else:
+                return
+            cpu.reg_write(UC_ARM_REG_R0, result)
+            cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
+
+        for address in (0x10402B96, 0x103FCF5C, 0x103FB344, 0x103FB314):
+            cpu.hook_add(UC_HOOK_CODE, native, begin=address, end=address)
+        settings = int(self.report["features"]["card_settings"]["grid"], 16) + delta
+        start = int(feature["render"], 16) + delta
+        first = feature["bitmap_first"]
+        grid = feature["grid_bitmap_first"]
+        for preferences, right, changed_rows in (
+            ((1, 0, 0, 0, 0, 0), (grid, 0xD7, 0xD1, 0xD1, 0xD1, 0xD1), ()),
+            ((4, 0xB1, 0xB75A, 0xC76E, 0xBD62, 1), (grid+2, 0xD7, 0xD2, 0xD2, 0xD7, 0xD2), range(1, 7)),
+            ((2, 0xB2, 0, 0, 0, 0), (grid+1, 0xD1, 0xD1, 0xD1, 0xD1, 0xD1), (1, 2)),
+            ((0, 0, 0, 0xC76D, 0, 0), (0xD1, 0xD7, 0xD1, 0xD1, 0xD7, 0xD1), (1, 5)),
+        ):
+            with self.subTest(preferences=preferences):
+                *ordered, wide = preferences
+                cpu.mem_write(settings, struct.pack("<10I", *ordered, 0, 0, 0, 0, wide))
+                resources.clear()
+                cpu.reg_write(UC_ARM_REG_SP, stop + 0xFF0)
+                cpu.reg_write(UC_ARM_REG_LR, stop | 1)
+                cpu.reg_write(UC_ARM_REG_R0, page)
+                cpu.emu_start(start | 1, stop, count=1200)
+                self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), stop)
+                self.assertNotIn(widgets_for_row(0, 0), resources)
+                self.assertNotIn(widgets_for_row(0, 3), resources)
+                for row, status in enumerate(right, start=1):
+                    self.assertEqual(resources[widgets_for_row(row, 0)], status)
+                    self.assertEqual(resources[widgets_for_row(row, 3)], first + row - 1 + rows * (row in changed_rows))
+
+    def test_firmware_grid_off_uses_the_native_clear_path(self):
+        if "firmware_menu" not in self.report["features"]:
+            self.skipTest("requires the ABI 6 firmware settings category")
+        from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB
+        from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R9, UC_ARM_REG_SP
+
+        cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        cpu.mem_map(BASE, 0x2000000)
+        cpu.mem_write(BASE, self.main)
+        delta = self.activate_cached_image(cpu)
+        stack = 0x20000000
+        cpu.mem_map(stack, 4096)
+        grid = int(self.report["features"]["card_settings"]["grid"], 16) + delta
+        for choice, native_draw, draw in ((0, 1, 0), (1, 1, 1), (2, 0, 0), (4, 1, 1)):
+            with self.subTest(choice=choice, native_draw=native_draw):
+                cpu.mem_write(grid, struct.pack("<I", choice))
+                cpu.reg_write(UC_ARM_REG_R0, native_draw)
+                cpu.reg_write(UC_ARM_REG_SP, stack + 0xFF0)
+                cpu.emu_start(0x10377061, 0x10377068, count=100)
+                self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), 0x10377068)
+                self.assertEqual(cpu.reg_read(UC_ARM_REG_R9), draw)
 
     def test_same_loader_accepts_two_compatible_module_payloads(self):
-        updated = bytearray(self.app[:-32] + b"\0\0\0\0")
-        struct.pack_into("<I", updated, 8, len(updated) - 64)
+        payload_size, = struct.unpack_from("<I", self.app, 8)
+        payload_end = 64 + payload_size
+        updated = bytearray(self.app[:payload_end] + bytes(4) + self.app[payload_end:-32])
+        struct.pack_into("<I", updated, 8, payload_size + 4)
         updated += hashlib.sha256(updated).digest()
         self.assertNotEqual(updated, self.app)
         for app in (self.app, updated):
@@ -951,6 +1542,7 @@ class CardLoadTests(unittest.TestCase):
             with self.subTest(length=len(content or b""), fail_read=fail_read):
                 state, grid, custom, calls = self.run_load(content, fail_read=fail_read)
                 self.assertEqual((state, grid, custom), (loader.READY, 0xA1871E08, 0x00080033))
+                self.assertEqual(self.category_count, 0x80009 if "firmware_menu" in self.report["features"] else 0x80008)
                 self.assertEqual(calls, ["open", "read", "close"] if content else ["open"])
 
     def test_native_preflight_failure_is_atomic(self):
@@ -961,11 +1553,14 @@ class CardLoadTests(unittest.TestCase):
         from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB
         from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_R0
         from z7_extensions.features import menu_joystick_z7 as joy
+        from z7_extensions.platform.z7_380 import I_MENU_STATE, SHOOTING_UI_STATE
 
         cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
-        cpu.mem_map(MODULE, (MAX_FILE + 4096) & ~4095)
-        cpu.mem_write(MODULE, self.app)
-        for address in (joy.PREFERENCE, joy.MENU_STACK, joy.PLAYBACK_ACTIVE):
+        delta = self.activate_cached_image(cpu)
+        if not delta:
+            cpu.mem_map(MODULE, (MAX_FILE + 4096) & ~4095)
+            cpu.mem_write(MODULE, self.app)
+        for address in (joy.PREFERENCE, joy.MENU_STACK, joy.PLAYBACK_ACTIVE, SHOOTING_UI_STATE):
             cpu.mem_map(address & ~4095, 4096)
         box = 0x20000000
         cpu.mem_map(box, 4096)
@@ -975,8 +1570,8 @@ class CardLoadTests(unittest.TestCase):
         cpu.mem_write(navigation + 8, struct.pack("<II", 1, item))
         cpu.mem_write(item, struct.pack("<I", item + 4))
         joystick = self.report["features"]["menu_joystick"]
-        preference = int(joystick["menu"]["preference"], 16)
-        entry = int(joystick["handler"], 16)
+        preference = int(joystick["menu"]["preference"], 16) + delta
+        entry = int(joystick["handler"], 16) + delta
         playback = 0x2B0003
         center = joy.JOYSTICK_CENTER
         combined = (0, 0, center | 0x40)
@@ -989,17 +1584,30 @@ class CardLoadTests(unittest.TestCase):
             (True, playback, 1, (0, 0, 0), (0, 0, 0)),
             (True, playback, 4, combined, combined),
             (True, 0x15, 1, combined, combined),
+            (True, 0, 0, combined, combined),
             (False, playback, 1, combined, combined),
         ]
         cases.extend((True, playback, 1, (0, 0, direction), (direction, 0, 0))
                      for direction in (0x10, 0x20, 0x40, 0x80))
-        for enabled, page, phase, original, expected in cases:
-            with self.subTest(enabled=enabled, page=hex(page), phase=phase, original=original):
-                cpu.mem_write(preference, struct.pack("<H", joy.ON_MARKER if enabled else 0))
-                cpu.mem_write(item + 4, struct.pack("<I", page))
-                cpu.mem_write(joy.PLAYBACK_ACTIVE, bytes([phase]))
-                cpu.mem_write(report, struct.pack("<III", *original))
-                cpu.reg_write(UC_ARM_REG_R0, report)
-                cpu.reg_write(UC_ARM_REG_LR, finish | 1)
-                cpu.emu_start(entry | 1, finish, count=512)
-                self.assertEqual(struct.unpack("<III", cpu.mem_read(report, 12)), expected)
+        i_menu_cases = [
+            (True, 0, 0, combined, (0x40, 1, 0)),
+            (True, 0, 0, (0, 1, center), (0, 1, 0)),
+            (True, 0, 0, (0, 0, 0), (0, 0, 0)),
+            (False, 0, 0, combined, combined),
+        ]
+        i_menu_cases.extend((True, 0, 0, (0, 0, direction), (direction, 0, 0))
+                            for direction in (0x10, 0x20, 0x40, 0x80))
+        for ui_state, group in ((9, cases), (I_MENU_STATE, i_menu_cases)):
+            for enabled, page, phase, original, expected in group:
+                with self.subTest(ui_state=ui_state, enabled=enabled, page=hex(page), phase=phase,
+                                  original=original):
+                    cpu.mem_write(SHOOTING_UI_STATE, bytes([ui_state]))
+                    cpu.mem_write(navigation + 8, struct.pack("<I", int(bool(page))))
+                    cpu.mem_write(preference, struct.pack("<H", joy.ON_MARKER if enabled else 0))
+                    cpu.mem_write(item + 4, struct.pack("<I", page))
+                    cpu.mem_write(joy.PLAYBACK_ACTIVE, bytes([phase]))
+                    cpu.mem_write(report, struct.pack("<III", *original))
+                    cpu.reg_write(UC_ARM_REG_R0, report)
+                    cpu.reg_write(UC_ARM_REG_LR, finish | 1)
+                    cpu.emu_start(entry | 1, finish, count=512)
+                    self.assertEqual(struct.unpack("<III", cpu.mem_read(report, 12)), expected)

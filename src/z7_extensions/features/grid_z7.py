@@ -46,6 +46,7 @@ def build(source, persistent=False, native_choice=False, extra_grids=False, four
             or im.words(0x101E3E70, 1)[0] != STATE):
         raise ValueError('Unexpected Z7 workspace or grid instruction window')
     obj = im.words(OBJECT, 11)
+    firmware_menu = getattr(plan, "firmware_menu", False)
     meta = list(im.words(obj[10], 7))
     callbacks = im.words(obj[4], 5)
     if (obj[0] != (PAGE << 16) | 2 or callbacks[0] != 0x104EFA6B
@@ -93,6 +94,10 @@ def build(source, persistent=False, native_choice=False, extra_grids=False, four
                    ('thirds', '3x3', THIRDS_ID, 2, 2),
                    ('center', '2x2', 0x7A32, 4, 1)]
         sizes.update(geometry=256, enter=768, center=64)
+    if firmware_menu:
+        from .firmware_menu_z7 import FOURTHS_LABEL, GRID_LABEL, GRID_OFF_LABEL, GRID_PAGE
+        choices[0] = ('fourths', '4x4', 0x1901, 1, 3)
+        sizes.update(fourths=96, thirds=96, center=96)
     choices += [('off', 'Off', 0x1902, 0, 3)]
     row_count = len(choices)
     functions = {name: plan.alloc(bytes(size)) for name, size in sizes.items()}
@@ -159,17 +164,13 @@ def build(source, persistent=False, native_choice=False, extra_grids=False, four
         from .grid_native_z7 import configure
         configure(plan, functions, code, thirds_table, choices=choices if expanded else None)
     if "off" in code:
-        sizes["off"] = 64
+        sizes["off"] = 96 if firmware_menu else 64
         functions["off"] = plan.alloc(bytes(sizes["off"]))
     for name, text in code.items():
         plan.put(functions[name], assemble(text, functions[name], sizes[name]))
     dispatch = im.words(meta[4], 2)
     maps = []
-    for name, _, _, _, _ in choices:
-        is_off = name == 'off'
-        if is_off and name not in functions:
-            maps.append(dispatch[1])
-            continue
+    def action_events(is_off, target):
         events = bytearray(im.read(dispatch[int(is_off)], 17 * 16))
         activation_count = 0
         for index in range(17):
@@ -177,15 +178,39 @@ def build(source, persistent=False, native_choice=False, extra_grids=False, four
             if event in (0x239, 0x25F):
                 if (fn, predicate, destination) != (0x104F5593 if is_off else 0x104F5589, 0, 0x3A1):
                     raise ValueError('Unexpected native grid activation contract')
-                struct.pack_into('<I', events, index * 16 + 4, functions[name] | 1)
+                struct.pack_into('<I', events, index * 16 + 4, target | 1)
                 activation_count += 1
         if activation_count != 2:
             raise ValueError('Missing native grid activation events')
-        maps.append(plan.alloc(events))
+        return events
+
+    if firmware_menu:
+        handlers = plan.alloc(struct.pack(f'<{row_count}I', *(functions[name] | 1 for name, *_ in choices)))
+        selected = plan.alloc(assemble(f"""
+            push {{r4,lr}}; {call(0x104061EC)} cbz r0,done;
+            ldrh r1,[r0,#2]; movw r2,#{GRID_PAGE}; cmp r1,r2; bne done;
+            ldrh r1,[r0,#22]; ldrh r0,[r0,#24]; adds r1,r0;
+            cmp r1,#{row_count}; bhs done;
+            {c('r2', handlers)} ldr.w r2,[r2,r1,lsl #2];
+            pop.w {{r4,lr}}; bx r2;
+            done: pop {{r4,pc}};
+        """, plan.address, 96))
+        common = action_events(False, selected)
+        if action_events(True, selected) != common:
+            raise ValueError('Native grid rows require separate event templates')
+        maps = [plan.alloc(common)] * row_count
+    else:
+        for name, _, _, _, _ in choices:
+            is_off = name == 'off'
+            maps.append(dispatch[1] if is_off and name not in functions
+                        else plan.alloc(action_events(is_off, functions[name])))
     controls = bytearray(original_controls[:28] * (row_count - 1) + original_controls[28:])
     resource_ids = dict(zip(range(1, 3), GRID_LABELS)) if fixed_labels else {}
     for index, (_, _, control_id, _, _) in enumerate(choices):
-        if index in resource_ids:
+        if firmware_menu:
+            label = (FOURTHS_LABEL, *GRID_LABELS, GRID_OFF_LABEL)[index]
+            struct.pack_into('<3I', controls, index * 28, label, 0xFFFF, GRID_LABEL)
+        elif index in resource_ids:
             struct.pack_into('<I', controls, index * 28, resource_ids[index])
         elif index in dynamic_rows:
             struct.pack_into('<I', controls, index * 28, 39 + index)
@@ -204,17 +229,29 @@ def build(source, persistent=False, native_choice=False, extra_grids=False, four
     rectangles = [plan.alloc(struct.pack(f'<{row_count * 4}h', *rect)) for rect in (boxes, labels_rect, values)]
     geometry = plan.alloc(struct.pack('<4I', row_count, *rectangles))
     meta[1], meta[3], meta[4], meta[5] = geometry, control_table, dispatch_table, row_count | (row_count << 16)
+    if firmware_menu:
+        title = list(im.words(meta[2], 12))
+        title[0] = GRID_LABEL
+        meta[2] = plan.alloc(struct.pack('<12I', *title))
     metadata = plan.alloc(struct.pack('<7I', *meta))
-    plan.edit(OBJECT + 40, struct.pack('<I', metadata), 'Independent Z7 grid page metadata')
-    plan.edit(obj[4], struct.pack('<I', functions['enter'] | 1), 'Independent grid page constructor')
+    page, page_object = PAGE, OBJECT
+    if firmware_menu:
+        page = GRID_PAGE
+        callbacks = plan.alloc(struct.pack('<5I', functions['enter'] | 1, *callbacks[1:]))
+        template = list(obj)
+        template[0], template[4], template[10] = (page << 16) | 2, callbacks, metadata
+        page_object = plan.alloc(struct.pack('<11I', *template))
+    else:
+        plan.edit(OBJECT + 40, struct.pack('<I', metadata), 'Independent Z7 grid page metadata')
+        plan.edit(obj[4], struct.pack('<I', functions['enter'] | 1), 'Independent grid page constructor')
     if not native_choice:
         plan.edit(HEAP_SITE, jump(HEAP_SITE, functions['cold'], 12), 'Reserve grid choice state', HEAP_EXPECTED)
     plan.edit(GEOMETRY_SITE, jump(GEOMETRY_SITE, functions['geometry'], 12),
               'Select immutable native grid table', GEOMETRY_EXPECTED)
     plan.features['grid'] = dict(functions={key: hex(value) for key, value in functions.items()},
         state=hex(STATE), state_bytes=STATE_BYTES, magic=hex(MAGIC),
-        table=hex(TABLE), thirds_table=hex(thirds_table), page=hex(PAGE),
-        object=hex(OBJECT), metadata=hex(metadata), geometry=hex(geometry),
+        table=hex(TABLE), thirds_table=hex(thirds_table), page=hex(page),
+        object=hex(page_object), metadata=hex(metadata), geometry=hex(geometry),
         controls=hex(control_table), dispatch=hex(dispatch_table),
         control_ids=[0x1901, THIRDS_ID, 0x1902],
         choices=['4x4', '3x3', 'Off'], native_property='0x102D',
@@ -240,6 +277,8 @@ def build(source, persistent=False, native_choice=False, extra_grids=False, four
             off_behavior='Off stores 0; On, 3x3, 2x2 store 1, 2, 4 respectively')
     if fixed_labels:
         plan.features['grid']['label_resources'] = resource_ids
+    if firmware_menu:
+        plan.features['grid']['callbacks'] = hex(callbacks)
     eg, report = plan.finish()
     preset = ('grid-four-choices-emulator-only' if four_grids else
               'grid-layouts-emulator-only' if extra_grids else

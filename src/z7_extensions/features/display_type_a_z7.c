@@ -1,6 +1,11 @@
 /* Z7 C 3.80 virtual horizon on the photo LCD and EVF GUI surfaces. */
 #include <stdint.h>
 
+#ifdef Z7_RELOCATABLE_DISPLAY
+extern unsigned char z7_card_display_state[];
+#define Z7_EVF_HISTORY ((uintptr_t)z7_card_display_state)
+#endif
+
 #define NATIVE(type, address) ((type)(uintptr_t)((address) | 1u))
 #define MODE (*(volatile const uint8_t *)0xa18293e4u)
 #define OUTPUT (*(volatile const uint8_t *)0xa18237c6u)
@@ -43,6 +48,33 @@ struct Surface {
     int erased;
 };
 
+#ifdef Z7_CACHED_ONLY
+struct DirtyRow { uint16_t start, end; };
+#define DIRTY_ROWS ((struct DirtyRow *)(Z7_EVF_HISTORY + 128))
+#define PUBLISH_RANGE NATIVE(void (*)(uint32_t *, unsigned), 0x101e9facu)
+
+static void publish_horizon(const struct Surface *surface)
+{
+    unsigned first = 0, last = 0;
+    for (int y = 0; y < surface->height; ++y) {
+        struct DirtyRow *row = &DIRTY_ROWS[y];
+        if (!row->end)
+            continue;
+        unsigned start = ((y * surface->width + row->start) * 4u) & ~63u;
+        unsigned end = ((y * surface->width + row->end) * 4u + 63u) & ~63u;
+        if (!last || start > last + 64u || end - first > 65536u) {
+            if (last)
+                PUBLISH_RANGE(surface->pixels + first / 4, last - first);
+            first = start;
+        }
+        last = end;
+        *row = (struct DirtyRow){0};
+    }
+    if (last)
+        PUBLISH_RANGE(surface->pixels + first / 4, last - first);
+}
+#endif
+
 static int horizon_target(void)
 {
     unsigned output = OUTPUT;
@@ -79,6 +111,7 @@ static int magnitude(int value)
     return value < 0 ? -value : value;
 }
 
+#ifndef Z7_CACHED_ONLY
 static int erase_level(uint32_t *pixels, int count)
 {
     /* The previous overlay on this canvas supplies the visibility latch. */
@@ -92,7 +125,34 @@ static int erase_level(uint32_t *pixels, int count)
     }
     return was_visible;
 }
+#endif
 
+#if defined(Z7_CACHED_ONLY)
+static void mark_pixel(struct Surface *surface, int x, int y, uint32_t color)
+{
+    x += surface->x_offset;
+    y += surface->y_offset;
+    if ((unsigned)x < (unsigned)surface->width && (unsigned)y < (unsigned)surface->height) {
+        uint32_t *pixel = surface->pixels + y * surface->width + x;
+        if (!color) {
+            if (!level_pixel(*pixel))
+                return;
+            surface->erased = 1;
+        } else if (*pixel >> 24) {
+            return;
+        }
+        *pixel = color;
+#ifdef Z7_CACHED_ONLY
+        struct DirtyRow *row = &DIRTY_ROWS[y];
+        if (!row->end || x < row->start)
+            row->start = x;
+        if (x >= row->end)
+            row->end = x + 1;
+#endif
+    }
+}
+
+#else
 static void mark_pixel(struct Surface *surface, int x, int y, uint32_t color)
 {
     x += surface->x_offset;
@@ -108,6 +168,8 @@ static void mark_pixel(struct Surface *surface, int x, int y, uint32_t color)
             *pixel = color;
     }
 }
+
+#endif
 
 static void draw_reference(struct Surface *surface, uint32_t ink)
 {
@@ -260,6 +322,18 @@ struct LevelHistory {
 
 static volatile struct LevelHistory *level_history(uint32_t *pixels, int target)
 {
+#ifdef Z7_CACHED_ONLY
+    volatile struct LevelHistory *slots = (volatile struct LevelHistory *)Z7_EVF_HISTORY;
+    slots += target ? 4 : 0;
+    volatile struct LevelHistory *available = 0;
+    for (unsigned index = 0; index < 4; ++index) {
+        if (slots[index].pixels == pixels)
+            return &slots[index];
+        if (!available && (!slots[index].pixels || slots[index].pitch < 0))
+            available = &slots[index];
+    }
+    return available;
+#else
 #ifdef Z7_EVF_HISTORY
     if (target == 2) {
         volatile struct LevelHistory *history = (volatile struct LevelHistory *)Z7_EVF_HISTORY;
@@ -277,10 +351,18 @@ static volatile struct LevelHistory *level_history(uint32_t *pixels, int target)
     (void)target;
 #endif
     return 0;
+#endif
 }
 
 static int clear_surface(struct Surface *surface, volatile struct LevelHistory *history)
 {
+#ifdef Z7_CACHED_ONLY
+    if (!history)
+        return 0;
+    if (history->pixels == surface->pixels && history->pitch >= 0)
+        draw_level(surface, history->roll, history->pitch, 1);
+    history->pixels = surface->pixels;
+#else
     if (!history)
         return erase_level(surface->pixels, surface->width * surface->height);
     if (history->pixels != surface->pixels) {
@@ -290,6 +372,7 @@ static int clear_surface(struct Surface *surface, volatile struct LevelHistory *
     } else if (history->pitch >= 0) {
         draw_level(surface, history->roll, history->pitch, 1);
     }
+#endif
     history->pitch = -1;
     return surface->erased;
 }
@@ -307,12 +390,20 @@ int clear_horizon(void)
     if (target < 0)
         return 0;
     SYNC();
+#ifdef Z7_CACHED_ONLY
+    if (OUTPUT != (unsigned)target || MODE != (unsigned)target + 1 || (target == 2 && MOVIE))
+        return 1;
+#endif
     uint32_t *pixels = canvas(LCD_BUFFER);
     if (!pixels)
         return 0;
     struct Surface surface = level_surface(pixels, target);
     clear_surface(&surface, level_history(pixels, target));
+#ifdef Z7_CACHED_ONLY
+    publish_horizon(&surface);
+#else
     PUBLISH(0);
+#endif
     return 1;
 }
 
@@ -344,6 +435,12 @@ int paint_horizon(uint32_t widget)
         return 0;
     struct Surface surface = level_surface(pixels, target);
     volatile struct LevelHistory *history = level_history(pixels, target);
+#ifdef Z7_CACHED_ONLY
+    if (!history) {
+        DIRTY(controller, 0);
+        return 1;
+    }
+#endif
     int was_visible = clear_surface(&surface, history);
     if (roll_valid && pitch >= 0) {
         int folded = distance_from_axis(pitch, 180 * Q16);
@@ -356,7 +453,11 @@ int paint_horizon(uint32_t widget)
             }
         }
     }
+#ifdef Z7_CACHED_ONLY
+    publish_horizon(&surface);
+#else
     PUBLISH(0);
+#endif
     DIRTY(controller, 0);
     return 1;
 }

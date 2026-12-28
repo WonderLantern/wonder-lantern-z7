@@ -24,14 +24,14 @@ Build `card-abi7-af-fix10` passed physical testing on an original Nikon Z7 runni
 Highlights and fixes in v2.1
 
 - **Wide-area AF detection** (`a14`). Defaults to Off. When enabled, Wide-area AF (L) follows the a4 setting for face and eye detection, face-only detection, animal detection, or Off.
-- **Custom AF-ON function** (`f9`). Choose Switch AF-S to AF-C, Switch to center-point AF, or Off.
+- **Custom AF-ON function** (`f9`). Choose Switch AF-S to AF-C, Switch to center-point AF, or Off. With the center-point option selected in photo live view, hold AF-ON to use centered single-point AF in either AF-S or AF-C. Release AF-ON to restore the previous AF-area mode.
 - **Virtual horizon and histogram.** To fix the lag seen when the updated horizon ran from the card, v2.1 moves it back into the camera firmware. The histogram now uses a compact layout similar to the Z8's.
 
 v2.1 also includes all the features from v2.0.
 
 - **More framing grids.** Custom Setting `d9` offers the stock 4×4 grid, 3×3, and 2×2.
 - **Updated virtual horizon.** The Type A design follows the Z8 C 3.12 horizon. It hides automatically when the camera points straight up or down.
-- **Histogram and horizon together.** Use DISP to switch between histogram only, both together, and horizon only.
+- **Histogram and horizon together.** Use DISP to switch between histogram only, both together, and horizon only. The last DISP page is restored after a cold boot; if the card module needed by the combined page is unavailable, the page before it is shown.
 - **Battery percentage.** The shooting display shows the percentage inside the battery icon. The indicator turns red at 20% or below.
 - **Auto ISO shortcut** (`f8`). Press the ISO button twice to toggle Auto ISO.
 - **Lens focal length display.** Custom Setting `d12` supports PZ and non-PZ lenses and offers **Always display**, **Detailed view only**, and **Off**.
