@@ -1,4 +1,4 @@
-"""Package the V2.1 (ABI 5) loader generator as a Windows x64 executable."""
+"""Package the v2.1.7-alpha (ABI 7) loader generator as a Windows x64 executable."""
 
 import argparse
 from importlib.metadata import distribution
@@ -12,22 +12,22 @@ import sys
 from tempfile import TemporaryDirectory
 
 from windows_loader_delta import make_delta
-from z7_extensions.cli import build_artifacts
 from z7_extensions.container import extract_eg
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "Z7_FirmwarePatch_V2.1"
-LOADER_SHA256 = "1e503de4c6b87877b1330a9c8ec56bda2d6ac23191831ae2c8d83e5064b487de"
+NAME = "Z7_FirmwarePatch_V2.1.7-alpha"
+LOADER_SHA256 = "4b7161157af3b61d686cfcfc83556fb7764da149febec13bcb7aa3b65f026052"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
-    parser.add_argument("--llvm-bin", type=Path, help="Directory containing Clang and LLD")
+    parser.add_argument("--build-dir", type=Path, required=True,
+                        help="Directory containing the ABI 7 build.json and EG161080.BIN")
     parser.add_argument("--expected-sha256", default=LOADER_SHA256,
                         help="Expected loader fingerprint for this build")
-    parser.add_argument("--output", type=Path, default=ROOT / ".private/dist/abi5")
+    parser.add_argument("--output", type=Path, default=ROOT / ".private/dist/abi7")
     args = parser.parse_args()
     if sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"} or sys.maxsize <= 2**32:
         parser.error("Packaging requires x64 Python on Windows")
@@ -36,8 +36,14 @@ def main():
         parser.error("--output must be a new directory")
     try:
         source = args.source.read_bytes()
-        loader, _, _ = build_artifacts(source, args.llvm_bin, action="loader")
-        delta = make_delta(extract_eg(source), loader, args.expected_sha256.lower())
+        manifest = json.loads((args.build_dir / "build.json").read_bytes())
+        if manifest.get("abi") != 7 or manifest.get("release_version") != "v2.1.7-alpha":
+            raise ValueError("Expected a v2.1.7-alpha ABI 7 build.")
+        expected = args.expected_sha256.lower()
+        if manifest.get("sha256") != expected:
+            raise ValueError("The build manifest does not match the expected loader SHA-256.")
+        loader = (args.build_dir / "EG161080.BIN").read_bytes()
+        delta = make_delta(extract_eg(source), loader, expected)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

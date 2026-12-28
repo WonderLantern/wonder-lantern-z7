@@ -33,9 +33,9 @@ def build_artifacts(source, llvm_bin=None, *, action="build", jpeg_trace=False, 
     if release_version is not None and (not photo_subject_af or
             not re.fullmatch(r"v[0-9]+(?:\.[0-9]+){1,2}(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?", release_version)
             or len(release_version) > 24):
-        raise ValueError("--release-version requires --photo-subject-af and a version such as v2.1.6-alpha")
+        raise ValueError("--release-version requires --photo-subject-af and a version such as v2.1.7-alpha")
     if photo_subject_af:
-        release_version = release_version or "v2.1.6-alpha"
+        release_version = release_version or "v2.1.7-alpha"
         cached_module = True
     abi = (card_relocation.AF_ABI if photo_subject_af else
            card_relocation.ABI if cached_module else card_plan.ABI)

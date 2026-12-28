@@ -1,4 +1,4 @@
-"""Standalone Windows front end for the Z7 V2.1 (ABI 5) loader."""
+"""Standalone Windows front end for the Z7 v2.1.7-alpha (ABI 7) loader."""
 
 import binascii
 import hashlib
@@ -15,8 +15,8 @@ from z7_extensions.container import Z7_CONTAINER_SIZE
 from windows_loader_delta import apply_delta
 
 
-VERSION = "V2.1"
-TITLE = f"Nikon Z7 C3.80 侧载加载器 {VERSION} (ABI 5)"
+VERSION = "v2.1.7-alpha"
+TITLE = f"Nikon Z7 C3.80 侧载加载器 {VERSION} (ABI 7)"
 NIKON_URL = "https://downloadcenter.nikonimglib.com/zh-cn/download/fw/558.html"
 PROJECT_URL = "https://github.com/WonderLantern/wonder-lantern-z7"
 WARNING = (
@@ -175,7 +175,7 @@ class FirmwareApp:
             field.insert(0, value)
             field.state(["readonly"])
             field.pack(fill="x", pady=(5, 13))
-        ttk.Label(panel, text="请搭配与此加载器匹配的 Z7APP.BIN 和 Z7MENU.DAT。").pack(anchor="w", pady=(0, 10))
+        ttk.Label(panel, text="请搭配同次构建的 Z7APP.BIN 和 Z7CONFIG.DAT。").pack(anchor="w", pady=(0, 10))
         close = ttk.Button(panel, text="确定", style="Primary.TButton", command=dialog.destroy)
         close.pack(anchor="e")
         dialog.bind("<Return>", lambda _event: dialog.destroy())
