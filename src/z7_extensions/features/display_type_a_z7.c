@@ -383,12 +383,32 @@ static struct Surface level_surface(uint32_t *pixels, int target)
     return (struct Surface){pixels, width, height, (width - WIDTH) / 2, (height - HEIGHT) / 2, 0};
 }
 
+/* The original callback clears its own rectangle and both axes. It may
+ * already have drawn on a canvas before the card dispatcher went live. */
+#ifdef Z7_CACHED_ONLY
+static int defer_builtin(void)
+{
+    return (OUTPUT == 0 || OUTPUT == 2) && !MOVIE;
+}
+
+static void take_over(volatile struct LevelHistory *history, uint32_t *pixels,
+                      void (*native_clear)(void) __attribute__((unused)))
+{
+    if (history && history->pixels != pixels) {
+        native_clear();
+        SYNC();
+    }
+}
+#else
+static int defer_builtin(void) { return 0; }
+#endif
+
 __attribute__((section(".text.clear")))
-int clear_horizon(void)
+int clear_horizon(uint32_t unused __attribute__((unused)), void (*native_clear)(void) __attribute__((unused)))
 {
     int target = horizon_target();
     if (target < 0)
-        return 0;
+        return defer_builtin();
     SYNC();
 #ifdef Z7_CACHED_ONLY
     if (OUTPUT != (unsigned)target || MODE != (unsigned)target + 1 || (target == 2 && MOVIE))
@@ -396,9 +416,13 @@ int clear_horizon(void)
 #endif
     uint32_t *pixels = canvas(LCD_BUFFER);
     if (!pixels)
-        return 0;
+        return defer_builtin();
     struct Surface surface = level_surface(pixels, target);
-    clear_surface(&surface, level_history(pixels, target));
+    volatile struct LevelHistory *history = level_history(pixels, target);
+#ifdef Z7_CACHED_ONLY
+    take_over(history, pixels, native_clear);
+#endif
+    clear_surface(&surface, history);
 #ifdef Z7_CACHED_ONLY
     publish_horizon(&surface);
 #else
@@ -408,14 +432,14 @@ int clear_horizon(void)
 }
 
 __attribute__((section(".text.paint")))
-int paint_horizon(uint32_t widget)
+int paint_horizon(uint32_t widget, void (*native_clear)(void) __attribute__((unused)))
 {
     uint32_t controller = CONTROLLER;
     if (OUTPUT == 0 && widget != controller)
-        return 0;
+        return defer_builtin();
     int target = horizon_target();
     if (target < 0)
-        return 0;
+        return defer_builtin();
     unsigned page = DISP;
     if (page != 3 && page != HORIZON_ONLY) {
         DIRTY(controller, 0);
@@ -432,10 +456,11 @@ int paint_horizon(uint32_t widget)
         return 1;
     uint32_t *pixels = canvas(LCD_BUFFER);
     if (!pixels)
-        return 0;
+        return defer_builtin();
     struct Surface surface = level_surface(pixels, target);
     volatile struct LevelHistory *history = level_history(pixels, target);
 #ifdef Z7_CACHED_ONLY
+    take_over(history, pixels, native_clear);
     if (!history) {
         DIRTY(controller, 0);
         return 1;

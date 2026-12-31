@@ -172,7 +172,7 @@ def _three_row_geometry(plan):
 
 def _install_page(plan, *, page=PAGE, label_id=LABEL, controls_ids=(ON_CONTROL, OFF_CONTROL),
                   preference=PREFERENCE, on_marker=ON_MARKER, pointer=PAGE_POINTER,
-                  clear_gesture=True, defer_getter=False, alternate=None, choices=None, apply=None):
+                  clear_gesture=True, defer_getter=False, alternate=None, choices=None, apply=None, icons=None, refresh=None):
     im = plan.image
     obj = list(im.words(0xA1836F8C, 11))
     meta = list(im.words(obj[10], 7))
@@ -193,6 +193,7 @@ def _install_page(plan, *, page=PAGE, label_id=LABEL, controls_ids=(ON_CONTROL, 
         """
     enter = _assemble(plan, f"""
         push {{r4-r6,lr}}; mov r5,r0;
+        {invoke(refresh) if refresh else ''}
         {constant('r0', preference)} ldrh r0,[r0];
         {selected_control}
         selected:
@@ -209,6 +210,8 @@ def _install_page(plan, *, page=PAGE, label_id=LABEL, controls_ids=(ON_CONTROL, 
         if row[0] != 0x232 + stock_row or row[6] != 0x1901 + stock_row:
             raise ValueError("Unexpected native On/Off row")
         row[:3] = [label, 0xFFFF, label_id]
+        if icons:
+            row[4:6] = [0x1001, icons[len(controls)]]
         row[6] = control
         controls.append(_words(*row))
         handler_code = f"""
@@ -220,6 +223,16 @@ def _install_page(plan, *, page=PAGE, label_id=LABEL, controls_ids=(ON_CONTROL, 
         """
         if apply:
             handler_code = f"movw r0,#{marker}; {tail(apply)}"
+        if icons:
+            if dispatch:
+                dispatch.append(dispatch[0])
+                handlers[name] = handlers[choices[0][1]]
+                continue
+            handler_code = f"""
+                push {{r4,lr}}; {invoke(0x104061EC)}
+                ldrh r1,[r0,#22]; ldrh r0,[r0,#24]; adds r0,r1;
+                pop.w {{r4,lr}}; {tail(apply)}
+            """
         handler = _assemble(plan, handler_code)
         handlers[name] = hex(handler)
         dispatch.append(_events(plan, templates[stock_row], 17, {
@@ -234,6 +247,10 @@ def _install_page(plan, *, page=PAGE, label_id=LABEL, controls_ids=(ON_CONTROL, 
     meta[2] = plan.alloc(_words(*title))
     meta[3] = plan.alloc(b"".join(controls))
     meta[4] = plan.alloc(_words(*dispatch))
+    if icons:
+        if len(icons) != len(choices) or len(choices) != 6:
+            raise ValueError("Expected six native icon rows")
+        meta[0], meta[1], meta[5], meta[6] = 0x1000, 0x114418A8, 0x60006, 0x1000
     if len(choices) == 3:
         meta[1] = _three_row_geometry(plan)
         meta[5] = 0x30003
@@ -492,11 +509,11 @@ def install_menu(plan, *, iso=True, af_on=False, focal=False, joystick=False, ad
         if wide_area:
             settings.append((wide.PAGE, wide.TITLE, wide.CONTROL, wide.PREFERENCE, 0, wide.ON_MARKER, 0))
     extra_pages = []
-    bitmap_ids = firmware.bitmap_ids(len(settings)) if firmware_menu else None
+    bitmap_ids = firmware.bitmap_ids(len(settings), plan.af_module) if firmware_menu else None
     if getattr(plan, "af_module", False):
         from . import photo_subject_af_z7
         extra_pages = photo_subject_af_z7.install_settings(plan, settings, labels)
-        first, count = firmware.bitmap_ids(len(settings))
+        first, count = firmware.bitmap_ids(len(settings), plan.af_module)
         bitmap_ids = first, count + len(plan.photo_af_icons)
     label = install_labels(plan, labels, bitmap_ids)
     common = dict(parent_page=firmware.PAGE if firmware_menu else PARENT_PAGE, default="off", label_lookup=hex(label),

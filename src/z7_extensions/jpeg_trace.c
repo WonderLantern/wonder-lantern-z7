@@ -3,7 +3,7 @@
 
 #define CAPACITY 64u
 #define LOG_MAGIC 0x474c375au /* Z7LG */
-#define VERSION 1u
+#define VERSION 2u
 #define FOOTER 0x444e4537u /* 7END */
 #define SUCCESS 0x04390080
 #define FW(type, address) ((type)(uintptr_t)((address) | 1))
@@ -138,6 +138,38 @@ void trace_saved(uint32_t record, uint32_t arg2, uint32_t arg3)
     }
 }
 
+static void trace_write(uint32_t site, uint32_t status, uint32_t address,
+                        uint32_t requested, const volatile uint32_t *stack)
+{
+    uint32_t dcf = stack[2];
+    if ((dcf & 15u) != 0u && (dcf & 15u) != 3u)
+        return;
+    /* The error path can leave the caller's actual-count word untouched. */
+    unsigned object_writer = site == 0x1026fd2a;
+    unsigned success = status == (object_writer ? SUCCESS : 0u);
+    Record entry = {.kind = 4, .site = site, .job = dcf, .output = stack[1],
+                    .destination = address, .length = success ? stack[0] : 0u,
+                    .flags = status, .extra0 = requested};
+    if (object_writer && success && descriptor(entry.output, 0x18) && half(entry.output, 4) != 2u) {
+        entry.geometry = word(entry.output, 0x10);
+        entry.strides = word(entry.output, 0x14);
+        entry.related = 1u;
+    }
+    append(&entry);
+}
+
+void trace_object_write(uint32_t status, uint32_t address, uint32_t requested,
+                        const volatile uint32_t *stack)
+{
+    trace_write(0x1026fd2a, status, address, requested, stack);
+}
+
+void trace_direct_write(uint32_t status, uint32_t address, uint32_t requested,
+                        const volatile uint32_t *stack)
+{
+    trace_write(0x1026fdd4, status, address, requested, stack);
+}
+
 typedef struct {
     const char *path;
     uint32_t mode;
@@ -227,3 +259,125 @@ void trace_export(void)
     }
     release(&export_busy);
 }
+
+#ifdef TRACE_AREA
+/* Keep only the first frame and first Y write per profile and display.
+ * The frame and job descriptors are read-only. Never map the pixel data. */
+static unsigned seen_preview, seen_plane;
+
+static unsigned active_profile(void)
+{
+    unsigned profile = word(TRACE_AREA, 0);
+    if (word(TRACE_ENABLE, 0) != 1 || profile > 3 || word(0xa24e1e00, 0))
+        return 0;
+    return profile;
+}
+
+static int first_sample(unsigned *seen, unsigned profile, unsigned output, unsigned variant)
+{
+    unsigned bit = 1u << (profile + (output == 4 ? 4 : 0) + 8 * variant);
+    if (__atomic_load_n(seen, __ATOMIC_RELAXED) & bit)
+        return 0;
+    return !(__atomic_fetch_or(seen, bit, __ATOMIC_RELAXED) & bit);
+}
+
+void trace_preview(unsigned y_offset, unsigned uv_offset, unsigned frame, unsigned driver)
+{
+    unsigned profile = active_profile();
+    if (!profile)
+        return;
+    unsigned output = word(0xa181c764, 0), mode = word(0xa1815cdc, 0) & 255;
+    if (!first_sample(&seen_preview, profile, output, mode != 9))
+        return;
+    Record entry = {.kind = 5, .site = 0x1023b83a, .context = profile, .job = frame,
+                    .input = driver, .output = output, .destination = y_offset,
+                    .length = uv_offset, .related = word(0xa24e3044, 0)};
+    if (descriptor(frame, 0xf0)) {
+        entry.flags = word(frame, 0) & 255;
+        entry.y = word(frame, 0xe8);
+        entry.chroma = word(frame, 0xec);
+    }
+    Record status = {.kind = 8, .site = entry.site, .context = profile, .job = frame,
+                     .output = output, .flags = mode, .related = entry.related,
+                     .geometry = word(0xa1821394, 0), .extra0 = word(0xa201d510, 0) & 255,
+                     .extra1 = word(0xa201d65a, 0) & 255};
+    status.input = word(0xa181f91c, 0);
+    if (descriptor(status.input, 12))
+        status.strides = word(status.input, 8);
+    if (descriptor(driver, 36)) {
+        status.y = word(driver, 0) & 255;
+        status.chroma = word(driver, 16);
+        if (status.chroma == 0xa1801234 || status.chroma == 0xa1801250)
+            status.destination = word(status.chroma, 4);
+        unsigned geometry = word(driver, 32);
+        if (descriptor(geometry, 0x24c)) {
+            entry.geometry = word(geometry, 0x23c);
+            entry.strides = word(geometry, 0x244);
+            entry.extra0 = word(geometry, 0x240);
+            entry.extra1 = word(geometry, 0x248);
+        }
+    }
+    append(&entry);
+    append(&status);
+}
+
+void trace_plane(unsigned controller, unsigned plane, unsigned lr, unsigned address, unsigned bank)
+{
+    unsigned profile = active_profile();
+    if (!profile || plane)
+        return;
+    unsigned output = word(0xa181c764, 0), mode = word(0xa1815cdc, 0) & 255;
+    if (!first_sample(&seen_plane, profile, output, mode != 9))
+        return;
+    Record entry = {.kind = 6, .site = 0x10241698, .context = profile, .job = lr,
+                    .input = controller, .output = output, .y = address,
+                    .length = bank, .extra1 = mode, .flags = word(0xa1821394, 0), .related = word(0xa24e3044, 0)};
+    if (descriptor(controller, 8))
+        entry.extra0 = word(controller, 4);
+    append(&entry);
+}
+
+void trace_still(unsigned job, unsigned context, unsigned index)
+{
+    unsigned profile = active_profile();
+    if (!profile || !descriptor(job, 0x40) || !descriptor(context, 0x194))
+        return;
+    Record entry = {.kind = 7, .site = 0x10124a3e, .context = context, .job = job,
+                    .input = profile, .output = index, .y = word(job, 0x1c),
+                    .chroma = word(job, 0x20), .geometry = word(job, 0x24),
+                    .strides = word(job, 0x28), .flags = word(context, 0x190),
+                    .related = word(context, 0x170), .extra0 = word(job, 0x38),
+                    .extra1 = word(job, 0x3c)};
+    append(&entry);
+}
+
+/* Record the constructor even when the primary size hook is bypassed. */
+static void trace_shot(unsigned site, unsigned job, unsigned ctx, unsigned argument, unsigned caller)
+{
+    unsigned profile = active_profile();
+    if (!profile || !descriptor(ctx, 0x2814))
+        return;
+    Record entry = {.kind = 9, .site = site, .context = ctx, .job = job, .input = profile,
+                    .output = caller, .y = argument,
+                    .chroma = word(ctx, 0) & 255, .destination = word(ctx, 0x70),
+                    .length = word(ctx, 0x88) & 255, .geometry = word(ctx, 0x2538) & 255,
+                    .strides = (word(ctx, 0x2810) >> 8) & 255, .flags = word(ctx, 0x190),
+                    .related = word(ctx, 0x170),
+                    .extra0 = word(0xa24e325c, 0), .extra1 = (word(0xa24e326c, 0) & 255) | ((word(0xa24e3270, 0) & 255) << 8) |
+                              ((word(0xa24e3274, 0) & 255) << 16)};
+    append(&entry);
+}
+
+void trace_still_entry(unsigned job, unsigned context, unsigned arg, unsigned unused, unsigned caller)
+{
+    (void)unused;
+    trace_shot(0x10124458, job, context, arg, caller);
+}
+
+void trace_secondary(unsigned job, unsigned context, unsigned arg, unsigned unused, unsigned caller)
+{
+    (void)arg;
+    (void)unused;
+    trace_shot(0x10124c5a, job, context, 0, caller);
+}
+#endif

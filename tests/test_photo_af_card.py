@@ -8,7 +8,7 @@ import unittest
 
 from z7_extensions import card_loader as loader
 from z7_extensions.card_plan import HEADER, MODULE, TEXT_SETTINGS_TEMPLATE
-from z7_extensions.card_relocation import AF_ABI, AF_DISPLAY_STATE, AF_SLOTS
+from z7_extensions.card_relocation import AF_ABI, AF_SLOTS
 import test_card_load
 
 
@@ -31,8 +31,48 @@ class PhotoAFCardTests(unittest.TestCase):
         cls.app = (root / "Z7APP.BIN").read_bytes()
         cls.main = (root / "loader.main.bin").read_bytes()
         cls.root = root
+        cls.slots = cls.report.get("dispatch_capacity", AF_SLOTS)
         cls.feature = cls.report["features"]["photo_subject_af"]
         cls.entries = {name: int(value, 16) for name, value in cls.feature["functions"].items()}
+
+    def test_master_switch_blocks_all_loads_and_enables_immediately(self):
+        from unicorn import UC_HOOK_CODE
+        from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC
+        from z7_extensions.features import firmware_menu_z7 as menu
+
+        actions = self.report["features"]["master_switch"]["actions"]
+        entries = self.report["loader_functions"]
+        state, _, _, calls = self.run_load(self.app, master_enabled=False,
+                                           auto_times=range(0, 20000, 500))
+        self.assertEqual(state, loader.READY)
+        self.assertEqual(calls, [])
+        cpu = self.loader_cpu
+        saved = []
+
+        def save(machine, *_):
+            saved.append(bytes(machine.mem_read(menu.MASTER_PREF, 2)))
+            machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
+
+        def execute(address):
+            cpu.reg_write(UC_ARM_REG_LR, 0x20000001)
+            cpu.emu_start(int(address, 16) | 1, 0x20000000, count=150_000_000)
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), 0x20000000)
+
+        cpu.hook_add(UC_HOOK_CODE, save, begin=0x10117860, end=0x10117860)
+        for value in (0, 0xb75a, 0xffff):
+            cpu.mem_write(menu.MASTER_PREF, struct.pack("<H", value))
+            for path in ("load", "auto", "activate"):
+                execute(entries[path])
+        self.assertEqual(calls, [])
+        self.assertEqual(self.config_opens, 0)
+        execute(actions["on"])
+        self.assertEqual(saved, [struct.pack("<H", menu.MASTER_ON)])
+        self.assertEqual(calls.count("open"), 1)
+        self.assertEqual(cpu.mem_read(loader.STATE, 4), struct.pack("<I", loader.ACTIVE))
+        execute(actions["off"])
+        self.assertEqual(saved[-1], bytes(2))
+        self.assertEqual(cpu.mem_read(loader.STATE, 4), struct.pack("<I", loader.ACTIVE))
+        self.assertEqual(self.run_load(self.app, master_enabled=False)[3], [])
 
     def test_cacheable_activation_and_stock_fallback(self):
         for app, options in (
@@ -51,8 +91,9 @@ class PhotoAFCardTests(unittest.TestCase):
             self.assertEqual(address & 0xffff, 0)
             self.assertEqual(calls.count("free_staging"), 1)
             self.assertNotIn("free", calls)
-            self.assertLess(len(self.app), AF_DISPLAY_STATE)
-            self.assertEqual(image[AF_DISPLAY_STATE:AF_DISPLAY_STATE + 0x1000], bytes(0x1000))
+            display_state = self.feature["state_offset"] - 0x1000
+            self.assertLessEqual(HEADER + struct.unpack_from("<I", self.app, 8)[0], display_state)
+            self.assertEqual(image[display_state:display_state + 0x1000], bytes(0x1000))
 
     def test_rear_frame_hold(self):
         self.check_frame_hold(0x4000, 1024, 682, False)
@@ -94,6 +135,8 @@ class PhotoAFCardTests(unittest.TestCase):
             self.assertEqual(state, loader.ACTIVE if app else loader.READY)
             cpu = self.loader_cpu
             cpu.mem_map(0x20140000, 0x8000)
+            if feature.get("mark_layer"):
+                cpu.mem_map(0xa24e1000, 0x3000)
             cpu.mem_map(0xa201d000, 4096)
             cpu.mem_map(0xa2a04000, 0x4000)
             cpu.mem_map(0xDCA00000, 0x300000)
@@ -152,7 +195,8 @@ class PhotoAFCardTests(unittest.TestCase):
             cpu.mem_write(src, bytes(size))
             cpu.mem_write(uv, bytes(size//2))
             display(0)
-            self.assertEqual(cpu.mem_read(copy, len(pixels)), expected)
+            # h13 defaults to off, with unmarked snapshots.
+            self.assertEqual(cpu.mem_read(copy, len(pixels)), pixels if feature.get("mark_layer") else expected)
             put(0xa18b89e4, 0)
             display(1)
             self.assertEqual((get(lcd+0x214), get(lcd+0x224)), (src, uv))
@@ -186,6 +230,240 @@ class PhotoAFCardTests(unittest.TestCase):
             display(2, 0, 0x102416CC)
             self.assertEqual((get(lcd+0x214), get(lcd+0x224)), (src+64, uv))
             self.assertEqual(get(lcd+0x260), 0x200)
+            if feature.get("mark_layer"):
+                self.check_burst_marks(cpu, display, put, get, lcd, evf, pixels, expected)
+
+    def check_burst_marks(self, cpu, display, put, get, lcd, evf, pixels, expected_copy):
+        from unicorn import UC_HOOK_CODE
+        from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0
+        base = self.relocated_image[0]
+        burst = self.report["features"]["burst_hpp"]
+        enabled = base + burst["enabled_offset"]
+        active = base + burst["state_offset"] + 8
+        canvas, size = 0xa5000000, 0x20001000
+        w, h = (1280, 960) if evf else (720, 480)
+        cpu.mem_map(canvas, 0x4b0000)
+        cpu.mem_write(size, struct.pack("<HH", w, h))
+        cpu.mem_write(0xa18237c6, bytes([2 if evf else 0]))
+        put(0xa181f91c, 0xa1801000)
+        put(0xa1801008, 0)
+        put(0xa24e2e20, 1)
+        put(0xa24e2e24, 2)
+        put(0xa24e1b80, 0)
+        put(0xa18b89e4, 1)
+        put(lcd + 0x260, 0x100)
+        put(lcd + 0x214, 0xdcaa6800)
+        put(lcd + 0x224, 0xdcbd3c00)
+        y_bytes = len(pixels) * 2 // 3
+        cpu.mem_write(0xdcaa6800, pixels[:y_bytes])
+        cpu.mem_write(0xdcbd3c00, pixels[y_bytes:])
+        copy = base + self.report["features"]["frame_hold"]["frame_offset"]
+        result = {0x103fa36a: size, 0x101e3dde: canvas, 0x101e3e2a: 1, 0x101e9fac: 0}
+        def native(machine, pc, *_):
+            machine.reg_write(UC_ARM_REG_R0, result[pc])
+            machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
+        for pc in result:
+            cpu.hook_add(UC_HOOK_CODE, native, begin=pc, end=pc)
+
+        def publish(marked):
+            cpu.reg_write(UC_ARM_REG_R0, 0)
+            cpu.reg_write(UC_ARM_REG_LR, 0x20000001)
+            cpu.emu_start(0x103fcb47, 0x20000000, count=1000000)
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), 0x20000000)
+            self.assertEqual(bytes(cpu.mem_read(canvas, len(expected))), expected if marked else original)
+
+        original = bytearray(w*h*4)
+        original[4*(w*8+w//2):4*(w*8+w//2)+4] = b"icon"
+        cpu.mem_write(canvas, bytes(original))
+        expected = original.copy()
+        length, thickness, inset = (352, 8, 10) if evf else (192, 4, 6)
+        for i in range(length):
+            for j in range(thickness):
+                x, y, d = (w-length)//2+i, (h-length)//2+i, inset+j
+                for index in (d*w+x, (h-1-d)*w+x, y*w+d, y*w+w-1-d):
+                    if not original[4*index+3]:
+                        expected[4*index:4*index+4] = b"\x01\x01\x01\xff"
+        for state in (0, 1):
+            put(enabled, 1)
+            put(active, state)
+            publish(False)
+            display(0)
+            self.assertEqual(get(lcd + 0x214), copy)
+            self.assertEqual(cpu.mem_read(copy, len(pixels)), expected_copy)
+            publish(False)
+            display(1)
+            publish(False)
+            display(0)
+            publish(False)
+            display(2, 0, 0x102416CC)
+            publish(False)
+            put(lcd + 0x260, 0x100)
+        for address, value in ((enabled, 0), (0xa24e2e24, 1), (0xa24e1b80, 1),
+                               (0xa1801008, 1), (0xa201d510, 1), (0xa18b89e4, 0)):
+            old = get(address)
+            put(address, value)
+            display(0)
+            if address in (enabled, 0xa24e2e24, 0xa24e1b80):
+                self.assertEqual(cpu.mem_read(copy, len(pixels)), pixels)
+            publish(False)
+            display(1)
+            put(address, old)
+        put(0xa238c234, 1)
+        publish(True)
+        display(2, 0, 0x102416CC)
+        publish(False)
+        put(0xa238c234, 0)
+        publish(False)
+        # A non-copyable source can still have a valid primary HUD.
+        put(lcd + 0x214, 0)
+        display(0)
+        publish(True)
+        put(0xa18b89e4, 0)
+        publish(False)
+        display(1)
+
+    def test_release_binding_reload(self):
+        if "burst_hpp" not in self.report["features"]:
+            self.skipTest("requires --burst-hpp")
+        keys = (b"fn1_press", b"fn2_press", b"sub_selector_press")
+        config = bytearray(b"".join(key + b"=3\n" for key in keys))
+        action = self.feature["h_settings"]["z7_custom_wide_enabled"]["actions"]["on"]
+        for actions in ((int(action, 16),), ()):
+            self.assertEqual(self.run_load(self.app, config=config, settings_actions=actions,
+                                            f2_assignments=(31, 38, 6))[0], loader.ACTIVE)
+            _, image = self.relocated_image
+            self.assertEqual(struct.unpack_from("<3I", image, HEADER + 4 * (self.slots + 23)), (3, 3, 3))
+            for key in keys:
+                self.assertIn(key + b"=3\n", config)
+        self.assertEqual(self.run_load(self.app, config=bytearray(b"fn1_press=4\n"))[0], loader.ACTIVE)
+        self.assertEqual(struct.unpack_from("<I", self.relocated_image[1], HEADER + 4 * (self.slots + 23)), (0,))
+
+    def test_hpp_switch_default_and_reload(self):
+        feature = self.report["features"].get("burst_hpp")
+        if feature is None:
+            self.skipTest("requires --burst-hpp")
+        for config, expected in ((b"", 0), (b"burst_hpp=1\n", 1), (b"burst_hpp=2\n", 0)):
+            self.assertEqual(self.run_load(self.app, config=bytearray(config))[0], loader.ACTIVE)
+            self.assertEqual(struct.unpack_from("<I", self.relocated_image[1], feature["enabled_offset"])[0],
+                             expected)
+
+    def test_hpp_release_and_depth(self):
+        from unicorn import UC_HOOK_CODE
+        from unicorn.arm_const import (UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0,
+                                       UC_ARM_REG_R1, UC_ARM_REG_SP)
+        from z7_extensions.features import burst_z7
+
+        feature = self.report["features"].get("burst_hpp")
+        if not feature:
+            self.skipTest("requires --burst-hpp")
+        from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB
+        cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        self.activate_cached_image(cpu)
+        for page in (0x10406000, 0xA1828000, 0xA1843000, 0xA18B6000, 0x2000F000):
+            cpu.mem_map(page, 4096)
+        cpu.mem_write(0xA1843CD0, struct.pack("<I", 0x1467))
+        cpu.mem_write(burst_z7.FAST_ROW, struct.pack("<6I", *burst_z7.STOCK))
+        base = self.relocated_image[0]
+        values = {7: 0, 0x208: 0, 0x209: 0, 0x501: 3, 0x507: 1}
+        writes = []
+
+        def prop(machine, pc, *_):
+            key = machine.reg_read(UC_ARM_REG_R0)
+            if pc == 0x104065B0:
+                values[key] = machine.reg_read(UC_ARM_REG_R1)
+                writes.append(key)
+                result = 1
+            else:
+                result = values[key]
+            machine.reg_write(UC_ARM_REG_R0, result)
+            machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
+
+        for site in (0x104065A4, 0x104065B0):
+            cpu.hook_add(UC_HOOK_CODE, prop, begin=site, end=site)
+
+        def call(name, a=0, b=0):
+            cpu.reg_write(UC_ARM_REG_R0, a & 0xffffffff)
+            cpu.reg_write(UC_ARM_REG_R1, b & 0xffffffff)
+            cpu.reg_write(UC_ARM_REG_SP, 0x20010000)
+            cpu.reg_write(UC_ARM_REG_LR, 0x20000001)
+            cpu.emu_start((base + feature["entries"][name]) | 1, 0x20000000, count=3000)
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), 0x20000000)
+
+        def check(mode, depth):
+            active = mode == 4
+            self.assertEqual(values[0x507], depth)
+            self.assertEqual(struct.unpack("<I", cpu.mem_read(base + feature["state_offset"], 4))[0], mode)
+            self.assertEqual(struct.unpack("<6I", cpu.mem_read(burst_z7.FAST_ROW, 24)),
+                             (80,) * 6 if active else burst_z7.STOCK)
+            self.assertEqual(struct.unpack("<I", cpu.mem_read(0xA1843CD0, 4))[0],
+                             feature["icons"][4] if active else 0x1467)
+
+        call("hpp_apply", 4)
+        check(0, 1)
+        call("hpp_apply", 3)
+        call("hpp_dial", 1)
+        check(5, 1)
+        call("hpp_dial", -1)
+        check(3, 1)
+        cpu.mem_write(base + feature["enabled_offset"], struct.pack("<I", 1))
+        for quality in range(4):
+            for original in (0, 1):
+                values[0x501], values[0x507] = quality, original
+                forced = 0 if quality <= 1 else original
+                writes.clear()
+                call("hpp_apply", 3)
+                check(3, original)
+                call("hpp_step", 0x41)
+                check(4, forced)
+                call("hpp_apply", 4)
+                call("hpp_dial", 1)
+                check(5, original)
+                call("hpp_dial", -1)
+                check(4, forced)
+                call("hpp_step", 0x40)
+                check(3, original)
+                if quality >= 2:
+                    self.assertNotIn(0x507, writes)
+        call("hpp_apply", 4)
+        for quality in (0, 3, 1, 2, 0):
+            call("hpp_changed", 0x501, quality)
+            values[0x501] = quality
+            check(4, int(quality > 1))
+        call("hpp_changed", 7, 1)
+        values[7] = 1
+        call("hpp_sync")
+        check(5, 1)
+        values.update({0x101b: 2, 0x1022: 2})
+        for mode, prop in ((5, 0x101b), (1, 0x1022)):
+            call("hpp_apply", mode)
+            call("hpp_dial", 0, -1)
+            self.assertEqual(values[prop], 3)
+            call("hpp_dial", 0, 1)
+            self.assertEqual(values[prop], 2)
+        previous = 1
+        for mode in (3, 4, 3):
+            for slot in (0xa182847c, 0xa18284ac):
+                cpu.mem_write(slot, b"\0")
+            call("hpp_apply", mode)
+            if mode == 4 or previous == 4:
+                for slot in (0xa182847c, 0xa18284ac):
+                    self.assertEqual(cpu.mem_read(slot, 1), b"\1")
+            previous = mode
+
+        saves = []
+        save = int(self.report["features"]["card_settings"]["save"], 16) + base - MODULE
+        save = struct.unpack("<I", cpu.mem_read(save + 4, 4))[0] & ~1
+        def save_config(machine, *_):
+            saves.append(struct.unpack("<I", machine.mem_read(base + feature["enabled_offset"], 4))[0])
+            machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
+        cpu.hook_add(UC_HOOK_CODE, save_config, begin=save, end=save)
+        values[0x501] = 1
+        call("hpp_apply", 4)
+        check(4, 0)
+        call("hpp_set_enabled", 0)
+        check(3, 1)
+        call("hpp_set_enabled", 0)
+        self.assertEqual(saves, [0])
 
     def test_burst_interval_activation(self):
         from itertools import product
@@ -296,7 +574,10 @@ class PhotoAFCardTests(unittest.TestCase):
         self.instant += 1000
         call("z7_custom_wide_gui")
         self.assertIn(b"custom_af_preset=1\n", config)
-        self.assertIn(b"xpan=1\n", config)
+        if "xpan_native" in self.report["features"]:
+            self.assertNotIn(b"xpan=", config)
+        else:
+            self.assertIn(b"xpan=1\n", config)
         self.assertIn(b"c2_shape=63\n", config)
         call("z7_custom_wide_stock_setting", 0x568, 6)
         self.instant += 1000
@@ -327,6 +608,83 @@ class PhotoAFCardTests(unittest.TestCase):
         self.assertEqual(self.config_opens, 1)
         self.assertEqual(config, b"grid=4\n")
 
+    def test_config_uses_cached_scratch_and_preserves_concurrent_save(self):
+        from unicorn import UC_HOOK_CODE
+        from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_R1
+
+        config = bytearray(b"grid=1\n")
+        self.run_load(self.app, config=config)
+        cpu = self.loader_cpu
+        base, _ = self.relocated_image
+        delta = base - MODULE
+        settings = self.report["features"]["card_settings"]
+        prefs = int(settings["grid"], 16) + delta
+        lock = prefs + 11 * 4
+        scratch = base + self.feature["state_offset"] + 4096 - 1600
+        writes = []
+
+        def on_write(machine, *_):
+            writes.append(machine.reg_read(UC_ARM_REG_R1))
+            if len(writes) == 1:
+                # Another task requested a save after this snapshot was formatted.
+                machine.mem_write(prefs, struct.pack("<I", 4))
+                machine.mem_write(lock, struct.pack("<I", 3))
+
+        cpu.hook_add(UC_HOOK_CODE, on_write, begin=0x1027C048, end=0x1027C048)
+        for tick, entry in enumerate((int(settings["save"], 16), self.entries["z7_custom_wide_gui"])):
+            self.instant = tick * 1000
+            cpu.reg_write(UC_ARM_REG_LR, 0x20000001)
+            cpu.emu_start((entry + delta) | 1, 0x20000000, count=500000)
+            self.assertEqual(writes, [scratch] * (tick + 1))
+        self.assertIn(b"grid=4\n", config)
+        self.assertEqual(cpu.mem_read(lock, 4), bytes(4))
+
+    def test_full_press_defers_card_io(self):
+        from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC
+
+        def run(entry, pressed, active=0, pending=0):
+            cpu = self.loader_cpu
+            cpu.mem_write(loader.FULL_PRESS, struct.pack("<I", pressed))
+            cpu.mem_write(0xA238C234, struct.pack("<I", active))
+            cpu.mem_write(0xA238C23C, struct.pack("<H", pending))
+            cpu.reg_write(UC_ARM_REG_LR, 0x20000001)
+            cpu.emu_start(entry | 1, 0x20000000, count=150_000_000)
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), 0x20000000)
+
+        auto = int(self.report["loader_functions"]["auto"], 16)
+        _, _, _, calls = self.run_load(None)
+        phases = ((1, 0, 0), (0, 0x200, 0), (0, 0, 0x200))
+        for self.instant, phase in zip((500, 1000, 1500), phases):
+            run(auto, *phase)
+        with self.subTest(operation="module"):
+            self.assertEqual(calls.count("open"), 1)
+        before = calls.count("open")
+        self.instant += 500
+        run(auto, 0)
+        self.assertEqual(calls.count("open"), before + 1)
+
+        config = bytearray(b"grid=4\n")
+        self.run_load(self.app, config=config, config_failures=("open",))
+        delta = self.relocated_image[0] - MODULE
+        gui = self.entries["z7_custom_wide_gui"] + delta
+        for self.instant, phase in zip((1000, 2000, 3000), phases):
+            run(gui, *phase)
+        with self.subTest(operation="restore"):
+            self.assertEqual(self.config_opens, 1)
+        self.instant += 1000
+        run(gui, 0)
+        self.assertEqual(self.config_opens, 2)
+        settings = self.report["features"]["card_settings"]
+        self.loader_cpu.mem_write(int(settings["grid"], 16) + delta, struct.pack("<I", 2))
+        for phase in phases:
+            run(int(settings["save"], 16) + delta, *phase)
+        with self.subTest(operation="save"):
+            self.assertEqual(config, b"grid=4\n")
+        self.instant += 1000
+        run(gui, 0)
+        self.assertIn(b"grid=2\n", config)
+        self.assertEqual(self.config_opens, 3)
+
     def test_boot_missing_card_exhausts_retry_budget(self):
         attempts = self.report["auto_load"]["attempts"]
         state, _, _, calls = self.run_load(None, auto_times=range(0, (attempts + 3) * 500, 500))
@@ -342,10 +700,10 @@ class PhotoAFCardTests(unittest.TestCase):
         self.assertEqual(self.run_load(self.app, config=config)[0], loader.ACTIVE)
         self.assertEqual(self.restored_preferences[:4], (2, 0xb2, 0xb75a, 0xc76e))
         active, image = self.relocated_image
-        control = HEADER + 4 * AF_SLOTS + 20 * 4
+        control = HEADER + 4 * self.slots + 20 * 4
         self.assertEqual(struct.unpack_from("<6I", image, control), (0, 0, 1, 0, 2, 0))
         h = self.feature["h_settings"]
-        self.assertEqual([entry["position"] for entry in h.values()], [7, 8])
+        self.assertEqual([entry["position"] for entry in h.values()], [8, 9])
         action = int(h["z7_custom_wide_enabled"]["actions"]["on"], 16)
         self.assertEqual(self.run_load(self.app, config=config,
                                        settings_actions=(action,))[0], loader.ACTIVE)
@@ -357,11 +715,503 @@ class PhotoAFCardTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<6I", image, control), (0, 0, 1, 0, 2, 0))
         self.assertEqual(self.wide_area_enabled, 1)
 
+    def test_xpan_photo_menu_selection(self):
+        area = self.report["features"].get("xpan_native")
+        if not area:
+            self.skipTest("requires --xpan-native")
+
+        def word(address):
+            return struct.unpack("<I", self.loader_cpu.mem_read(address, 4))[0]
+
+        self.run_load(None)
+        self.assertEqual(word(0xA1833E34), 0xA1876008)
+        config = bytearray(b"more_image_areas=1\n")
+        self.run_load(self.app, config=config)
+        delta = self.relocated_image[0] - MODULE
+        meta = word(0xA1833E34)
+        self.assertEqual(meta, int(area["meta"], 16) + delta)
+        self.assertEqual(word(meta + 20), 0x80008)
+        rows, events = word(meta + 12), word(meta + 16)
+        self.assertEqual(self.loader_cpu.mem_read(rows, 140), self.loader_cpu.mem_read(0x113ECCC4, 140))
+        self.assertEqual([word(rows + 160 + 28*i) for i in range(3)], [area["icon"] + i for i in (1, 2, 0)])
+        flag = int(area["preference"], 16) + delta
+        actions = [word(word(events + i * 4) + 6 * 16 + 4) - delta for i in range(8)]
+        for index in (5, 4, 6, 0, 7, 1, 7, 6, 5, 0):
+            self.run_load(self.app, config=config, photo_area=0, settings_actions=(actions[index],))
+            self.assertEqual(word(0xA24E3044), (0, 1, 2, 8, 4, 0, 1, 4)[index])
+            self.assertIn(f"xpan_area={(0, 0, 0, 0, 0, 2, 3, 1)[index]}\n".encode(), config)
+            self.assertIn(b"more_image_areas=1\n", config)
+            self.run_load(self.app, config=config)
+            self.assertEqual(word(flag), (0, 0, 0, 0, 0, 2, 3, 1)[index])
+
+    def test_xpan_shortcuts_use_only_native_area_values(self):
+        from unicorn.arm_const import (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2,
+                                      UC_ARM_REG_R3, UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R8,
+                                      UC_ARM_REG_R10, UC_ARM_REG_PC, UC_ARM_REG_SP)
+
+        feature = self.report["features"].get("xpan_native")
+        if not feature:
+            self.skipTest("requires --xpan-native")
+        self.run_load(self.app, config=bytearray(b"more_image_areas=1\nxpan_area=0\n"), photo_area=0, a4=0)
+        cpu = self.loader_cpu
+        flag = int(feature["preference"], 16) + self.relocated_image[0] - MODULE
+        cpu.mem_map(0xA2023000, 4096)
+
+        def put(address, *values):
+            cpu.mem_write(address, struct.pack(f"<{len(values)}I", *values))
+
+        def word(address):
+            return struct.unpack("<I", cpu.mem_read(address, 4))[0]
+
+        def replay(start, end):
+            cpu.reg_write(UC_ARM_REG_SP, 0x20010000)
+            cpu.emu_start(start | 1, end, count=5000)
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), end)
+
+        raw = (0, 1, 2, 8, 4, 0, 1, 4)
+        profile = (0, 0, 0, 0, 0, 2, 3, 1)
+        rows, cursor = 0x20002000, 0x20002100
+        for i, value in enumerate((*raw[:5], 5)):
+            put(rows + i*16, value, 0x7fffffff, 0x7fffffff, int(i < 5))
+        for i in range(8):
+            put(0xA20235A8, 0x80003)
+            cpu.reg_write(UC_ARM_REG_R2, i)
+            replay(0x103DDB58, 0x103DDC8E)
+            self.assertEqual((word(0xA24E3044), word(flag)), (raw[i], profile[i]))
+            cpu.reg_write(UC_ARM_REG_R3, feature["wheel_icons"][raw.index(raw[i])])
+            replay(0x102F5050, 0x102F5058)
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_R3), feature["wheel_icons"][i])
+            self.assertEqual(word(0x20010000), 0x1241)
+            put(flag+8, i)
+            put(cursor+4, 0x402)
+            put(cursor+0x2c, raw[i])
+            put(flag, 0)
+            cpu.reg_write(UC_ARM_REG_R0, cursor)
+            replay(0x103DF56C, 0x103DF574)
+            self.assertEqual((word(0xA24E3044), word(flag)), (raw[i], profile[i]))
+            for step, event in ((1, 0x41), (-1, 0x40)):
+                dest = (i + step) % 8
+                put(0xA182E36C, 8)
+                put(0xA24E3044, raw[i])
+                put(flag, profile[i])
+                cpu.reg_write(UC_ARM_REG_R1, event)
+                replay(0x103E2E84, 0x103DF72C)
+                self.assertEqual((word(0xA24E3044), word(flag)), (raw[dest], profile[dest]))
+                self.assertEqual((cpu.reg_read(UC_ARM_REG_R1), cpu.reg_read(UC_ARM_REG_R2)), (i, dest))
+                put(cursor, raw.index(raw[i]))
+                put(flag, profile[i])
+                for reg, value in ((UC_ARM_REG_R0, 1), (UC_ARM_REG_R1, 6), (UC_ARM_REG_R4, cursor),
+                                   (UC_ARM_REG_R5, rows), (UC_ARM_REG_R8, 0), (UC_ARM_REG_R10, step)):
+                    cpu.reg_write(reg, value)
+                replay(0x10130900, 0x1013090E)
+                self.assertEqual((cpu.reg_read(UC_ARM_REG_R0), word(flag)), (raw.index(raw[dest]), profile[dest]))
+
+    def test_area_save_waits_for_selector_exit(self):
+        from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SP
+        feature = self.report["features"].get("xpan_native")
+        if not feature:
+            self.skipTest("requires --xpan-native")
+        config = bytearray(b"more_image_areas=1\nxpan_area=2\n")
+        self.run_load(self.app, config=config, photo_area=0, a4=0)
+        cpu = self.loader_cpu
+        delta = self.relocated_image[0] - MODULE
+        flag = int(feature["preference"], 16) + delta
+        # The GUI retry trampoline follows the eight-byte save trampoline.
+        retry = int(self.report["features"]["card_settings"]["save"], 16) + delta + 8
+        cpu.mem_map(0xA2023000, 4096)
+        cpu.mem_write(0xA20235A8, struct.pack("<I", 0x80003))
+        cpu.mem_write(0xA1815CDC, bytes([13]))
+        cpu.mem_write(0xA24E3044, struct.pack("<I", 1))
+        cpu.mem_write(flag, struct.pack("<II", 3, 1))
+        for selector in (1, 0):
+            cpu.mem_write(0xA18298B8, bytes([selector, selector]))
+            cpu.reg_write(UC_ARM_REG_SP, 0x20010000)
+            cpu.reg_write(UC_ARM_REG_LR, 0x20000001)
+            cpu.emu_start(retry | 1, 0x20000000, count=100000)
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), 0x20000000)
+            self.assertEqual(cpu.mem_read(flag+4, 4), struct.pack("<I", selector))
+            self.assertIn(b"xpan_area=2\n" if selector else b"xpan_area=3\n", config)
+
+    def test_xpan_native_property_dispatch(self):
+        from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_PC
+
+        area = self.report["features"].get("xpan_native")
+        if not area:
+            self.skipTest("requires --xpan-native")
+        # Replay the shared Nikon setter up to the first stock instruction
+        # after its displaced prologue. The i and Fn controls use this path.
+        for profile, prop, value, expected in (
+                (1, 0x402, 4, 1), (1, 0xA00, 1, 1), (1, 0x402, 0, 0), (1, 0x402, 8, 0),
+                (2, 0x402, 0, 2), (2, 0x402, 1, 0), (3, 0x402, 1, 3), (3, 0x402, 0, 0)):
+            config = bytearray(f"more_image_areas=1\nxpan_area={profile}\n".encode())
+            self.run_load(self.app, config=config)
+            cpu = self.loader_cpu
+            cpu.reg_write(UC_ARM_REG_R0, prop)
+            cpu.reg_write(UC_ARM_REG_R1, value)
+            cpu.emu_start(0x101D61EF, 0x101D61F8, count=1000000)
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), 0x101D61F8)
+            flag = int(area["preference"], 16) + self.relocated_image[0] - MODULE
+            self.assertEqual(cpu.mem_read(flag, 4), struct.pack("<I", expected))
+            self.assertIn(f"xpan_area={expected}\n".encode(), config)
+
+    def test_native_xpan_job_isolation(self):
+        from unicorn.arm_const import (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2,
+                                       UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SP)
+
+        if "xpan_native" not in self.report["features"]:
+            self.skipTest("requires --xpan-native")
+        if "jpeg_trace" in self.report["features"]:
+            self.skipTest("passive area recorder")
+        job, ctx, end = 0x20001000, 0x20002000, 0x20000000
+        baseline = {}
+        for app, enabled in ((None, True), (self.app, False), (self.app, True)):
+            self.run_load(app, config=b"more_image_areas=1\nxpan_area=1\n" if enabled else b"more_image_areas=0\nxpan_area=1\n")
+            cpu = self.loader_cpu
+            cpu.mem_map(0xa24e1000, 0x3000)
+            cpu.mem_write(0xa24e325c, struct.pack("<I", 2))
+            original = bytes(cpu.mem_read(0xa18d27b0, 216))
+
+            def run(area, index, selected, movie=0, alternate=0, special=0):
+                cpu.mem_write(0xa24e3044, struct.pack("<I", selected))
+                cpu.mem_write(0xa24e1e00, struct.pack("<I", movie))
+                data = bytearray(0x3000)
+                data[0x170], data[0x191] = area, index
+                data[0x88], data[0x2811] = special, alternate
+                cpu.mem_write(ctx, bytes(data))
+                cpu.mem_write(job, bytes(0x100))
+                cpu.mem_write(job+4, struct.pack("<I", job+0x80))
+                for reg, value in ((UC_ARM_REG_R0, job), (UC_ARM_REG_R1, ctx), (UC_ARM_REG_R2, 0),
+                                   (UC_ARM_REG_SP, 0x20010000), (UC_ARM_REG_LR, end | 1)):
+                    cpu.reg_write(reg, value)
+                cpu.emu_start(0x10124459, end, count=10000)
+                self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), end)
+                self.assertEqual(cpu.reg_read(UC_ARM_REG_SP), 0x20010000)
+                self.assertEqual(cpu.mem_read(0xa18d27b0, 216), original)
+                return bytes(cpu.mem_read(job, 0x68))
+
+            for index, size in enumerate(((8256, 3048), (6192, 2280), (4128, 1520))):
+                for args in ((4, index, 4), (0, index, 0), (1, index, 1), (2, index, 2),
+                             (8, index, 8), (4, index, 0), (0, index, 4), (4, index, 4, 1),
+                             (4, index, 4, 0, 1), (4, index, 4, 0, 0, 1)):
+                    result = run(*args)
+                    if app is None:
+                        baseline[args] = result
+                    elif enabled and args == (4, index, 4):
+                        self.assertEqual(struct.unpack_from("<6H", result, 0x1e),
+                                         (8256, 3048, 8256, 3048, 16, 1236))
+                        self.assertEqual(struct.unpack_from("<4H", result, 0x38), (0, 0, 8256, 3048))
+                        self.assertEqual(struct.unpack_from("<2H", result, 0x56), size)
+                        self.assertEqual(struct.unpack_from("<2H", result, 0x52),
+                                         ((8256, 3072), (6208, 2304), (4128, 1536))[index])
+                    else:
+                        self.assertEqual(result, baseline[args], args)
+
+            if app and enabled:
+                flag = self.relocated_image[0] + int(self.report["features"]["xpan_native"]["preference"], 16) - MODULE
+                for profile, backend, outputs in (
+                        (2, 0, ((7328, 5496), (5472, 4104), (3648, 2736))),
+                        (3, 1, ((4128, 2752), (3096, 2064), (2064, 1376)))):
+                    cpu.mem_write(flag, struct.pack("<I", profile))
+                    w, h = outputs[0]
+                    for i, expected in enumerate(outputs):
+                        result = run(backend, i, backend)
+                        self.assertEqual(struct.unpack_from("<6H", result, 0x1e),
+                                         (8256, h, 8256, h, 16, (5520-h)//2))
+                        self.assertEqual(struct.unpack_from("<4H", result, 0x38),
+                                         ((8256-w)//2, 0, w, h))
+                        self.assertEqual(struct.unpack_from("<2H", result, 0x56), expected)
+                        for other in (0, 1, 4):
+                            if other != backend:
+                                self.assertEqual(run(other, i, other), baseline[other, i, other])
+                        self.assertEqual(run(backend, i, backend, 1), baseline[backend, i, backend])
+                        for quality in (0, 1):
+                            cpu.mem_write(0xa24e325c, struct.pack("<I", quality))
+                            self.assertEqual(run(backend, i, backend), baseline[backend, i, backend])
+                        cpu.mem_write(0xa24e325c, struct.pack("<I", 2))
+                cpu.mem_write(flag, struct.pack("<I", 1))
+            if app and enabled:
+                base, _ = self.relocated_image
+                cpu.mem_write(base + HEADER + 4 * (self.slots + 28), struct.pack("<I", 1))
+                self.assertEqual(run(4, 0, 4), baseline[4, 0, 4])
+
+    def test_area_descriptor_and_secondary_output(self):
+        from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R7, UC_ARM_REG_SP
+        feature = self.report["features"].get("xpan_native")
+        if not feature:
+            self.skipTest("requires --xpan-native")
+        if "jpeg_trace" in self.report["features"]:
+            self.skipTest("passive area recorder")
+        self.run_load(self.app, config=b"more_image_areas=1\n", photo_area=0, a4=0)
+        cpu = self.loader_cpu
+        cpu.mem_write(0xa24e325c, struct.pack("<I", 2))
+        flag = self.relocated_image[0] + int(feature["preference"], 16) - MODULE
+        ctx = 0x20001000
+        area_ctx = ctx + 0x170
+
+        def call(pc, a, b, caller):
+            for reg, val in ((UC_ARM_REG_R0, a), (UC_ARM_REG_R1, b), (UC_ARM_REG_LR, caller | 1),
+                             (UC_ARM_REG_SP, 0x20010000)):
+                cpu.reg_write(reg, val)
+            cpu.ctl_flush_tb()
+            cpu.emu_start(pc | 1, caller, count=10000)
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), caller)
+            return cpu.reg_read(UC_ARM_REG_R0)
+
+        for profile, area in ((1, 4), (2, 0), (3, 1)):
+            sizes = feature["profiles"][profile-1]
+            cpu.mem_write(flag, struct.pack("<I", profile))
+            cpu.mem_write(0xa24e3044, struct.pack("<I", area))
+            for index, size in enumerate(sizes):
+                cpu.mem_write(ctx, bytes(0x3000))
+                cpu.mem_write(area_ctx, bytes([area]))
+                cpu.mem_write(area_ctx+0x22, bytes([index]))
+                for caller in (0x101443aa, 0x101b8cba, 0x10141a80):
+                    call(0x101b8a26, area_ctx, area_ctx+2, caller)
+                    d = struct.unpack("<14H", cpu.mem_read(area_ctx+2, 28))
+                    if caller == 0x101443aa:
+                        native = d
+                        continue
+                    self.assertEqual(d[:8], native[:8])
+                    self.assertEqual(d[8]+d[10], 2*d[6])
+                    self.assertEqual(d[9]+d[11], 2*d[7])
+                    self.assertEqual(d[12:], tuple(size) if index else (0, 0))
+                    if not index:
+                        self.assertEqual((d[10]-d[8], d[11]-d[9]), tuple(size))
+                # Run the secondary aligned output job, not just its size query.
+                job = 0x20005000
+                cpu.mem_write(job+4, struct.pack("<I", job+0x80))
+                cpu.mem_write(ctx+0x170, bytes([area]))
+                cpu.mem_write(ctx+0x191, bytes([index]))
+                call(0x10124c5a, job, ctx, 0x10124d8c)
+                self.assertEqual(struct.unpack("<HH", cpu.mem_read(job+0x14, 4)), tuple(size))
+                for site in feature["size_callers"]:
+                    cpu.reg_write(UC_ARM_REG_R4, ctx)
+                    cpu.reg_write(UC_ARM_REG_R5, area_ctx if int(site, 16) == 0x101256ca else ctx)
+                    cpu.reg_write(UC_ARM_REG_R7, ctx)
+                    ptr = call(0x101e2e5a, area, index, int(site, 16)+4)
+                    self.assertEqual(struct.unpack("<HH", cpu.mem_read(ptr, 4)), tuple(size))
+                ptr = call(0x101e2e5a, area, index, 0x10166b8e)
+                stock_size = bytes(cpu.mem_read(ptr, 4))
+                self.assertNotEqual(stock_size, struct.pack("<HH", *size))
+                for quality in (0, 1):
+                    cpu.mem_write(0xa24e325c, struct.pack("<I", quality))
+                    call(0x10124c5a, job, ctx, 0x10124d8c)
+                    self.assertEqual(cpu.mem_read(job+0x14, 4), stock_size)
+                    call(0x101b8a26, area_ctx, area_ctx+2, 0x10141a80)
+                    self.assertEqual(cpu.mem_read(area_ctx+2, 28), struct.pack("<14H", *native))
+                cpu.mem_write(0xa24e325c, struct.pack("<I", 2))
+                for offset in (0, 0x70, 0x88, 0x190, 0x2538, 0x2811):
+                    cpu.mem_write(ctx+offset, b"\x01")
+                    call(0x10124c5a, job, ctx, 0x10124d8c)
+                    self.assertEqual(cpu.mem_read(job+0x14, 4), stock_size)
+                    call(0x101b8a26, area_ctx, area_ctx+2, 0x10141a80)
+                    self.assertEqual(cpu.mem_read(area_ctx+2, 28), struct.pack("<14H", *native))
+                    cpu.mem_write(ctx+offset, b"\x00")
+
+    def test_area_xmp(self):
+        import xml.etree.ElementTree as ET
+        from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R4, UC_ARM_REG_R7, UC_ARM_REG_SP, UC_ARM_REG_PC
+        feature = self.report["features"].get("xpan_native")
+        if not feature:
+            self.skipTest("requires --xpan-native")
+        if "jpeg_trace" in self.report["features"]:
+            self.skipTest("passive area recorder")
+        self.run_load(self.app, config=b"more_image_areas=1\n", photo_area=1, a4=0)
+        cpu = self.loader_cpu
+        cpu.mem_write(0xa24e325c, struct.pack("<I", 2))
+        flag = self.relocated_image[0] + int(feature["preference"], 16) - MODULE
+        ctx, buf = 0x20001000, 0x20004000
+
+        def emit(p, area, available=2047, overflow=0):
+            cpu.mem_write(flag, struct.pack("<I", p))
+            cpu.mem_write(0xa24e3044, struct.pack("<I", area))
+            cpu.mem_write(buf, bytes([0xcc])*2050)
+            cpu.mem_write(ctx+0x808, struct.pack("<III", buf, available, overflow))
+            cpu.reg_write(UC_ARM_REG_R4, ctx)
+            cpu.reg_write(UC_ARM_REG_R7, ctx+0x808)
+            cpu.reg_write(UC_ARM_REG_SP, 0x20010000)
+            cpu.ctl_flush_tb()
+            cpu.emu_start(0x10192e25, 0x10192e2c, count=100000)
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), 0x10192e2c)
+            end, remaining, error = struct.unpack("<III", cpu.mem_read(ctx+0x808, 12))
+            self.assertEqual((end-buf+remaining, error), (available, overflow))
+            self.assertEqual(cpu.mem_read(buf+available+1, 1), b"\xcc")
+            return bytes(cpu.mem_read(buf, end-buf)).decode()
+
+        from unicorn import UC_HOOK_CODE
+        from unicorn.arm_const import UC_ARM_REG_LR
+
+        def calibration(machine, pc, length, data):
+            machine.reg_write(UC_ARM_REG_R0, 0)
+            machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
+
+        cpu.hook_add(UC_HOOK_CODE, calibration, begin=0x1015b42c, end=0x1015b42c)
+
+        def writer(p, area):
+            cpu.mem_write(ctx, bytes(0x5000))
+            for addr, val in ((ctx, ctx+0x1000), (ctx+0x20, ctx+0x1100), (ctx+0xe8, buf),
+                              (flag, p), (0xa24e3044, area)):
+                cpu.mem_write(addr, struct.pack("<I", val))
+            cpu.reg_write(UC_ARM_REG_SP, 0x20010000)
+            cpu.reg_write(UC_ARM_REG_LR, 0x20000001)
+            cpu.reg_write(UC_ARM_REG_R0, ctx)
+            cpu.ctl_flush_tb()
+            cpu.emu_start(0x10192c75, 0x20000000, count=500000)
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), 0x20000000)
+            return bytes(cpu.mem_read(buf, 2048)).split(bytes(1))[0].decode()
+
+        closer = '</rdf:Description>'
+        self.assertEqual(emit(0, 0), closer)
+        for p, area in ((1,4),(2,0),(3,1)):
+            original = writer(0, area)
+            self.assertIn("<crd:CameraProfile>", original)
+            for quality in (0, 1):
+                cpu.mem_write(0xa24e325c, struct.pack("<I", quality))
+                self.assertEqual(writer(p, area), original)
+            cpu.mem_write(0xa24e325c, struct.pack("<I", 2))
+            self.assertEqual(writer(p, area), original + emit(p, area)[len(closer):])
+            self.assertEqual(emit(p, area, 128), closer)
+            self.assertEqual(emit(p, area, overflow=1), closer)
+            self.assertEqual(emit(p, 8), closer)
+            rdf = ET.fromstring('<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+                                '<rdf:Description>' + emit(p, area) + '</rdf:RDF>')
+            self.assertEqual(len(rdf), 2)
+            ns = "{http://ns.adobe.com/camera-raw-settings/1.0/}"
+            self.assertEqual(rdf[1].get(ns+"HasCrop"), "True")
+            coords = [float(rdf[1].get(ns+"Crop"+key)) for key in ("Left","Top","Right","Bottom")]
+            w,h = ((8256,4640),(8256,5504),(5408,3600))[p-1]
+            self.assertEqual([round((coords[2]-coords[0])*w),round((coords[3]-coords[1])*h)],
+                             feature["profiles"][p-1][0])
+
+    def test_photo_preview_planes(self):
+        from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_PC, UC_ARM_REG_SP
+        feature = self.report["features"].get("xpan_native")
+        if not feature:
+            self.skipTest("requires --xpan-native")
+        if "jpeg_trace" in self.report["features"]:
+            self.skipTest("passive area recorder")
+        self.run_load(self.app, config=b"more_image_areas=1\n", photo_area=1, a4=0)
+        cpu = self.loader_cpu
+        flag = self.relocated_image[0] + int(feature["preference"], 16) - MODULE
+        cpu.mem_map(0x20140000, 0x8000)
+        cpu.mem_map(0xa201d000, 4096)
+        cpu.mem_map(0xa2a04000, 0x4000)
+        cpu.mem_map(0xdc500000, 0x300000)
+        src, uv, frame, geom = 0xdc55a800, 0xdc687c00, 0x20002000, 0xa1802000
+
+        def put(addr, val):
+            cpu.mem_write(addr, struct.pack("<I", val))
+
+        def get(addr):
+            return int.from_bytes(cpu.mem_read(addr, 4), "little")
+
+        put(frame, 4)
+        put(frame+0xe8, src)
+        put(frame+0xec, uv)
+        put(0xa181f91c, 0xa1801000)
+        put(0xa1801008, 0)
+        put(0xa180a588, geom)
+        put(0xa1815cdc, 9)
+        for base in (src, self.relocated_image[0]):
+            for i in range(5):
+                a = (base>>20)+i
+                put(0xa2a04000+a*4, (a<<20)|0x14426)
+        def submit():
+            cpu.reg_write(UC_ARM_REG_R0, frame)
+            cpu.reg_write(UC_ARM_REG_R1, 1)
+            cpu.reg_write(UC_ARM_REG_SP, 0x20010000)
+            cpu.emu_start(0x1023b7f7, 0x1023b866, count=30000000)
+            self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), 0x1023b866)
+            return get(lcd+0x210), get(lcd+0x220)
+
+        for output, w, h in ((1, 1024, 682), (4, 1280, 960)):
+            lcd = 0x20144000 if output == 1 else 0x20140000
+            put(0xa180a568, int(output == 4))
+            put(0xa180a578, 0xa1801250 if output == 1 else 0xa1801234)
+            put(0xa181c764, output)
+            put(0xa1821394, output)
+            cpu.mem_write(geom+0x23c, struct.pack("<8H", w,h,0,0,w,h,0,0))
+            line = bytes(30+x*200//w for x in range(w))
+            cpu.mem_write(src, line*h)
+            cpu.mem_write(uv, bytes([70, 140])*(w*h//4))
+            for p, backend in ((3, 1), (2, 0), (1, 4), (0, 0)):
+                put(flag, p)
+                put(0xa24e3044, backend)
+                dest, color = submit()
+                if not p:
+                    self.assertEqual((dest, color), (src, uv))
+                    continue
+                self.assertNotEqual(dest, src)
+                self.assertEqual(color, dest+w*h)
+                row = cpu.mem_read(dest+w*(h//2), w)
+                self.assertAlmostEqual(row[w//2], 130, delta=1)
+                self.assertEqual(cpu.mem_read(color+w*(h//4)+w//2, 2), bytes([70,140]))
+                if p == 3:
+                    self.assertAlmostEqual(row[0], 53, delta=1)
+                    self.assertAlmostEqual(row[-1], 206, delta=1)
+                    top = 0 if output == 1 else 52
+                    self.assertEqual(cpu.mem_read(dest+top*w, w), row)
+                    if top:
+                        self.assertEqual(cpu.mem_read(dest+(top-1)*w, w), bytes([16])*w)
+                        self.assertEqual(cpu.mem_read(dest+(top+854)*w, w), bytes([16])*w)
+                elif p == 2:
+                    self.assertEqual(row[0], 16 if output == 1 else 41)
+                    if output == 1:
+                        self.assertEqual(row[:58], bytes([16])*58)
+                        self.assertEqual(row[-58:], bytes([16])*58)
+                        self.assertEqual(row[58:-58], line[58:-58])
+                        self.assertEqual(cpu.mem_read(color, 58), bytes([128])*58)
+                else:
+                    self.assertEqual(cpu.mem_read(dest, w), bytes([16])*w)
+                    self.assertEqual(cpu.mem_read(color, w), bytes([128])*w)
+                    height = 378 if output == 1 else 472
+                    top = ((h-height)//2) & ~1
+                    self.assertEqual(cpu.mem_read(dest+top*w, w), line)
+                    self.assertEqual(cpu.mem_read(dest+(top+height)*w, w), bytes([16])*w)
+                self.assertEqual(cpu.mem_read(src, w), line)
+                for busy in (loader.FULL_PRESS, 0xa238c234):
+                    put(busy, 1)
+                    self.assertEqual(submit(), (src, uv))
+                    put(busy, 0)
+
+    def test_more_areas_switch_and_legacy_config(self):
+        features = self.report["features"]
+        if "xpan_native" not in features:
+            self.skipTest("requires --xpan-native")
+        menu = features["xpan"]["menu"]
+        area = features["xpan_native"]
+        config = bytearray(b"xpan=1\nxpan_area=3\n")
+
+        def check(enabled, profile, action=None):
+            actions = () if not action else (int(menu["actions"][action], 16),)
+            self.run_load(self.app, config=config, settings_actions=actions)
+            base, image = self.relocated_image
+            def value(item):
+                return struct.unpack_from("<I", image, int(item["preference"], 16)-MODULE)[0]
+            self.assertEqual(value(menu), enabled)
+            self.assertEqual(value(area), profile)
+            meta = int.from_bytes(self.loader_cpu.mem_read(0xa1833e34, 4), "little")
+            self.assertEqual(meta, int(area["meta"], 16)+base-MODULE if enabled else 0xa1876008)
+            if action:
+                self.assertIn(f"more_image_areas={enabled}\n".encode(), config)
+                self.assertNotIn(b"xpan=", config)
+                self.assertIn(f"xpan_area={profile}\n".encode(), config)
+        check(0, 0)
+        check(1, 0, "on")
+        check(1, 0)
+        config[:] = b"more_image_areas=1\nxpan_area=3\n"
+        check(1, 3)
+        check(0, 0, "off")
+        check(0, 0)
+
     def test_xpan_primary_publisher(self):
         from unicorn import UC_HOOK_CODE
         from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1
 
-        menu = self.report["features"]["xpan"]["menu"]
+        feature = self.report["features"]["xpan"]
+        if "site" not in feature:
+            self.skipTest("requires the XPAN viewfinder mask")
+        menu = feature["menu"]
         config = bytearray(b"xpan=2\n")
         self.run_load(self.app, config=config)
         offset = int(menu["preference"], 16) - MODULE
@@ -407,17 +1257,30 @@ class PhotoAFCardTests(unittest.TestCase):
 
             for output, w, h, edge in ((0, 720, 480, 107), (2, 1280, 960, 243)):
                 cpu.mem_write(size, struct.pack("<HH", w, h))
-                for addr, value in ((0xa18237c6, output), (0xa18293e4, 3 if output else 0),
+                cpu.mem_write(0xa181c764, struct.pack("<I", 4 if output else 1))
+                results[0x10414756] = 7 if output else 2
+                for addr, value in ((0xa18237c6, output), (0xa18293e4, 0),
                                     (0xa182ed2c, 0), (0xa183de04, 0), (0xa1815cdc, 0)):
                     cpu.mem_write(addr, bytes([value]))
                 cpu.mem_write(frame + w * 4 * 90 + 4, b"icon")
                 publish(walk=True)
-                shade = b"\x01\x01\x01\x81" if module else bytes(4)
+                shade = b"\x01\x01\x01\xc0" if module else bytes(4)
                 for y in (edge - 1, h - edge):
                     self.assertEqual(cpu.mem_read(frame + w * 4 * y, 4), shade)
                 for y in (edge, h - edge - 1):
                     self.assertEqual(cpu.mem_read(frame + w * 4 * y, 4), bytes(4))
                 self.assertEqual(cpu.mem_read(frame + w * 4 * 90 + 4, 4), b"icon")
+                if module and output:
+                    # Same switch, with the level active and a temporary output mismatch.
+                    cpu.mem_write(0xa18293e4, b"\x03")
+                    publish(walk=True)
+                    self.assertEqual(cpu.mem_read(frame + w * 4 * 717, 4), shade)
+                    cpu.mem_write(0xa181c764, struct.pack("<I", 1))
+                    publish()
+                    self.assertEqual(cpu.mem_read(frame + w * 4 * 717, 4), bytes(4))
+                    cpu.mem_write(0xa181c764, struct.pack("<I", 4))
+                    publish(walk=True)
+                    self.assertEqual(cpu.mem_read(frame + w * 4 * 717, 4), shade)
                 cpu.mem_write(0xa183de04, b"\x01")
                 publish()
                 self.assertEqual(cpu.mem_read(frame + w * 4 * (edge-1), 4), bytes(4))
@@ -582,7 +1445,7 @@ class PhotoAFCardTests(unittest.TestCase):
                     curve, = struct.unpack("<I", cpu.mem_read(pointers + 4 * slot, 4))
                     self.assertEqual(struct.unpack("<66H", cpu.mem_read(curve, 132)), (862,) * 65 + (0xabcd,))
             self.assertEqual(cpu.mem_read(root, 1024), original)
-            cpu.mem_write(self.relocated_image[0] + HEADER + 4 * (AF_SLOTS + 28), struct.pack("<I", 1))
+            cpu.mem_write(self.relocated_image[0] + HEADER + 4 * (self.slots + 28), struct.pack("<I", 1))
             self.assertEqual(upload(), root)
 
     def test_wifi_switch_and_native_country_request(self):
@@ -590,7 +1453,7 @@ class PhotoAFCardTests(unittest.TestCase):
         from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_SP
 
         wifi = self.report["features"]["wifi_5ghz"]["menu"]
-        self.assertEqual(wifi["row"], 9)
+        self.assertEqual(wifi["row"], 10)
         self.assertIn(b"wifi_5ghz=0\n", TEXT_SETTINGS_TEMPLATE)
         on, off = (int(wifi["actions"][name], 16) for name in ("on", "off"))
 
@@ -683,7 +1546,7 @@ class PhotoAFCardTests(unittest.TestCase):
         from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R4, UC_ARM_REG_SP
 
         # C1 was saved at 17x7. Cancelling a C2 edit keeps its 5x7 default.
-        config = bytearray(b"custom_af_areas=1\nc1_shape=63\nc2_shape=6\nsubject_detection=3\n")
+        config = bytearray(b"more_image_areas=1\ncustom_af_areas=1\nc1_shape=63\nc2_shape=6\nsubject_detection=3\n")
         self.assertEqual(self.run_load(self.app, config=config, a4=2)[0], loader.ACTIVE)
         cpu = self.loader_cpu
         delta = self.relocated_image[0] - MODULE
@@ -713,11 +1576,36 @@ class PhotoAFCardTests(unittest.TestCase):
         # every layout family, stopping at the stock widget constructor.
         family = {0x15: 0x21, 0x16: 0x22, 0x3e: 0x21, 0x3f: 0x22}
         layouts = self.feature["i_menu"]["layouts"]
-        self.assertEqual(len(layouts), 8)
+        if "burst_hpp" in self.report["features"]:
+            family.update({0x1d: 0x2c, 0x46: 0x2c})
+            cpu.mem_write(self.relocated_image[0] + self.report["features"]["burst_hpp"]["enabled_offset"],
+                          struct.pack("<I", 1))
+        if "xpan_native" in self.report["features"]:
+            family.update({1: 3, 0x2a: 3})
+        self.assertEqual(len(layouts), 2 * len(family))
         for source, expanded in layouts.items():
             source = int(source)
             expanded += delta
             layout = cpu.mem_read(expanded, 1)[0]
+            if family[layout] in (3, 0x2c):
+                def word(address):
+                    return struct.unpack("<I", cpu.mem_read(address, 4))[0]
+                options = word(expanded + 4)
+                if family[layout] == 3:
+                    area = self.report["features"]["xpan_native"]
+                    icons = area["wheel_icons"]
+                    self.assertEqual(icons, [0x1240, 0x123f, 0x123d, 0x123c, 0x123e] +
+                                     [area["icon"] + i for i in (4, 5, 3)])
+                else:
+                    icons = self.report["features"]["burst_hpp"]["icons"]
+                    self.assertEqual(icons[:4] + icons[5:], [0x11ed, 0x1474, 0x1465, 0x1467, 0xe89])
+                n = len(icons)
+                widgets = [word(word(options + 8*i) + 4) for i in range(3, 3+n)]
+                self.assertEqual(len(set(widgets)), n)
+                for widget in widgets:
+                    self.assertEqual(word(widget + 8), n)
+                    atlas = word(widget + 4)
+                    self.assertEqual([word(atlas + 20*i + 8) for i in range(n)], icons)
             cpu.mem_write(0xA20235A8, bytes([family[layout]]))
             cpu.reg_write(UC_ARM_REG_SP, 0x20010000)
             cpu.reg_write(UC_ARM_REG_R0, source)
@@ -798,12 +1686,14 @@ class PhotoAFCardTests(unittest.TestCase):
         self.assertEqual(self.run_load(None)[0], loader.READY)
         cpu = self.loader_cpu
         for entry, stop, saved, stack in ((0x10386DF0, 0x103F930A, UC_ARM_REG_R5, 16),
+                                           (0x102E7D78, 0x102E7D80, UC_ARM_REG_R4, 16),
                                            (0x10430B0C, 0x10430B14, UC_ARM_REG_R4, 120)):
             cpu.reg_write(UC_ARM_REG_SP, 0x20010000)
-            cpu.reg_write(UC_ARM_REG_R0, 5)
+            argument = 0x20000100 if entry == 0x102E7D78 else 5
+            cpu.reg_write(UC_ARM_REG_R0, argument)
             cpu.emu_start(entry | 1, stop, count=200)
             self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), stop)
-            self.assertEqual(cpu.reg_read(saved), 5)
+            self.assertEqual(cpu.reg_read(saved), argument)
             self.assertEqual(cpu.reg_read(UC_ARM_REG_SP), 0x20010000 - stack)
 
     def test_loaded_notice_and_f2_native_menu_rows(self):
@@ -813,7 +1703,7 @@ class PhotoAFCardTests(unittest.TestCase):
                                        UC_ARM_REG_R9, UC_ARM_REG_SP)
         from z7_extensions.features import f2_z7, firmware_menu_z7 as menu, wifi_5ghz_z7
 
-        config = bytearray(TEXT_SETTINGS_TEMPLATE)
+        config = bytearray(TEXT_SETTINGS_TEMPLATE + b"more_image_areas=1\n")
         self.assertEqual(self.run_load(self.app, config=config)[0], loader.ACTIVE)
         cpu = self.loader_cpu
         stop = 0x20000000
@@ -850,9 +1740,9 @@ class PhotoAFCardTests(unittest.TestCase):
         settings = call(0x103FCCC2, 2, menu.PAGE)
         self.assertEqual(read(settings)[0], (menu.PAGE << 16) | 2)
         layout = read(read(settings, 11)[10], 7)
-        self.assertEqual(layout[5] & 0xffff, 13)
-        self.assertEqual(read(layout[3] + 4 * 28)[0], f2_z7.TITLE)
-        self.assertEqual(read(layout[3] + 9 * 28)[0], wifi_5ghz_z7.TITLE)
+        self.assertEqual(layout[5] & 0xffff, 14 + int("burst_hpp" in self.report["features"]))
+        self.assertEqual(read(layout[3] + 5 * 28)[0], f2_z7.TITLE)
+        self.assertEqual(read(layout[3] + 10 * 28)[0], wifi_5ghz_z7.TITLE)
         def current_page(machine, _pc, _size, _data):
             machine.reg_write(UC_ARM_REG_R0, settings)
             machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
@@ -862,15 +1752,32 @@ class PhotoAFCardTests(unittest.TestCase):
         self.assertEqual(native_event[0], 0x25F)
         call(native_event[1])
         self.assertEqual(fence.pop(), (2, menu.NOTICE_PAGE))
-        cpu.mem_write(settings + 22, struct.pack("<HH", 0, 4))
+        cpu.mem_write(settings + 22, struct.pack("<HH", 0, 5))
         call(native_event[1])
         self.assertEqual(fence.pop(), (2, f2_z7.SWITCH_PAGE))
-        cpu.mem_write(settings + 22, struct.pack("<HH", 3, 6))
+        cpu.mem_write(settings + 22, struct.pack("<HH", 3, 7))
         call(native_event[1])
         self.assertEqual(fence.pop(), (2, wifi_5ghz_z7.PAGE))
-        call(0x104BD4FC, 8, wifi_5ghz_z7.TITLE, stop + 0x300, stop + 0x304)
-        ptr, size = read(stop + 0x300, 2)
-        self.assertEqual(bytes(cpu.mem_read(ptr, size)).decode("utf-16-le"), "5 GHz Wi-Fi (US)")
+        if "xpan_native" in self.report["features"]:
+            area_meta = read(0xA1833E34)[0]
+            for row, text in enumerate(("4:3  (32x24)", "2X   (18x12)", "XPAN (65:24)"), 5):
+                label = read(read(area_meta + 12)[0] + row * 28)[0]
+                for language in (0, 8):
+                    call(0x104BD4FC, language, label, stop + 0x300, stop + 0x304)
+                    ptr, size = read(stop + 0x300, 2)
+                    self.assertEqual(bytes(cpu.mem_read(ptr, size)).decode("utf-16-le"), text)
+        labels = {
+            0x7A72: "自定义区域AF（C1/C2）",
+            0x7A80: "新AF侦测模型",
+            wifi_5ghz_z7.TITLE: "5GHz Wi-Fi (US)",
+            menu.NOTICE_VERSION: f"加载器版本：ABI {AF_ABI}",
+        }
+        if "xpan_native" not in self.report["features"]:
+            labels[0x7AA8] = "XPAN取景65:24"
+        for label, text in labels.items():
+            call(0x104BD4FC, 8, label, stop + 0x300, stop + 0x304)
+            ptr, size = read(stop + 0x300, 2)
+            self.assertEqual(bytes(cpu.mem_read(ptr, size)).decode("utf-16-le"), text)
         call(0x104BD4FC, 8, menu.NOTICE_APP_VERSION, stop + 0x300, stop + 0x304)
         ptr, size = read(stop + 0x300, 2)
         self.assertEqual(bytes(cpu.mem_read(ptr, size)).decode("utf-16-le"),
@@ -903,7 +1810,7 @@ class PhotoAFCardTests(unittest.TestCase):
         cpu.hook_add(UC_HOOK_CODE, draw_heading, begin=0x104F03BE, end=0x104F03BE)
         for resume in (0x104F02F0, 0x104F0804):
             cpu.hook_add(UC_HOOK_CODE, complete_stock_lookup, begin=resume, end=resume)
-        prefs = self.relocated_image[0] + HEADER + 4 * AF_SLOTS
+        prefs = self.relocated_image[0] + HEADER + 4 * self.slots
         candidate_icon = self.feature["f2"]["4168"]["icons"][1]
         put(prefs + 23 * 4, 1, 2, 1)
         entry, page = stop + 0x400, stop + 0x500
@@ -993,7 +1900,7 @@ class PhotoAFCardTests(unittest.TestCase):
         option = self.feature["f2_switch"]["actions"]
         self.assertEqual(self.run_load(self.app, config=config, settings_actions=(int(option["on"], 16),))[0],
                          loader.ACTIVE)
-        self.assertEqual(row_counts(), (44, 44, 25))
+        self.assertEqual(row_counts(), (45, 45, 26) if "burst_hpp" in self.report["features"] else (44, 44, 25))
         self.assertIn(b"f2_optimization=1\n", config)
         rows, events = record_rows()
         record_labels = dict(RECORD_DIALS)
@@ -1024,7 +1931,7 @@ class PhotoAFCardTests(unittest.TestCase):
         self.assertEqual(self.run_load(self.app, config=bytearray(b"fn1_press=1\n"))[0], loader.ACTIVE)
         cpu = self.loader_cpu
         base = self.relocated_image[0]
-        prefs = base + HEADER + 4 * AF_SLOTS + 20 * 4
+        prefs = base + HEADER + 4 * self.slots + 20 * 4
         stop, volume, report = 0x20000000, 0x20002000, 0x20002200
 
         def call(address, a, b=0):
@@ -1053,7 +1960,7 @@ class PhotoAFCardTests(unittest.TestCase):
         def fn1_count():
             return struct.unpack("<H", cpu.mem_read(0xA1871F84, 2))[0]
 
-        self.assertEqual(fn1_count(), 44)
+        self.assertEqual(fn1_count(), 44 + int("burst_hpp" in self.report["features"]))
         call(self.entries["z7_card_f2_page_check"] + base - MODULE, 2, 0x161)
         self.assertEqual(fn1_count(), 42)
         self.assertEqual(struct.unpack("<2I", cpu.mem_read(prefs + 6 * 4, 8)), (1, 0))
@@ -1124,7 +2031,7 @@ class PhotoAFCardTests(unittest.TestCase):
             expected = (7, 3) if assignment != 0x26 else (3, 7)
             self.assertEqual(input_report(0x4000, 0, 0, 0, 3, 7)[4:], expected)
             self.assertEqual(input_report(0, 0, 0, 0, 3, 7)[4:], (3, 7))
-        prefs = self.relocated_image[0] + HEADER + 4 * AF_SLOTS + 20 * 4
+        prefs = self.relocated_image[0] + HEADER + 4 * self.slots + 20 * 4
         for index, assignment in enumerate((0x25, 0x19, 0x26)):
             cpu.mem_write(0xA24F18D4, struct.pack("<I", assignment))
             cpu.mem_write(prefs, struct.pack("<3I", *(int(i == index) for i in range(3))))
@@ -1139,6 +2046,26 @@ class PhotoAFCardTests(unittest.TestCase):
         call("z7_card_copy_switch_baseline", report)
         self.assertEqual(struct.unpack("<3I", cpu.mem_read(report, 12)), (0, 0, 0x4000))
         self.assertEqual(input_report(0, 0, 0)[:3], (0, 0, 0))
+
+        if "burst_hpp" in self.report["features"]:
+            from unicorn.arm_const import UC_ARM_REG_R1
+            events = []
+            target = self.relocated_image[0] + self.report["features"]["burst_hpp"]["entries"]["hpp_dial"]
+            def observe(machine, *_):
+                events.append((machine.reg_read(UC_ARM_REG_R0), machine.reg_read(UC_ARM_REG_R1)))
+                machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
+            cpu.hook_add(UC_HOOK_CODE, observe, begin=target, end=target)
+            old = bytes(cpu.mem_read(prefs + 12, 12))
+            for index, (first, third) in enumerate(((0x4000, 0), (0, 0x4000), (0, 0x8000))):
+                cpu.mem_write(prefs + 12, struct.pack("<3I", *(3 * (i == index) for i in range(3))))
+                for scene in (13, 9):
+                    cpu.mem_write(0xA1815CDC, bytes([scene]))
+                    for a, b in ((1, 0), (0, 1)):
+                        incoming = (first, 0, third, 0, a, b)
+                        self.assertEqual(input_report(*incoming), incoming if scene == 13 else (0,) * 6)
+                        self.assertEqual(input_report(0, 0, 0, 0, a, b)[4:], (a, b))
+            cpu.mem_write(prefs + 12, old)
+            self.assertEqual(events, [(1, 0), (0, 1)] * 3)
 
         def timer(machine, _address, _size, _data):
             machine.mem_write(machine.reg_read(UC_ARM_REG_R0), struct.pack("<II", 0, 10))
@@ -1306,7 +2233,7 @@ class PhotoAFCardTests(unittest.TestCase):
         delta = self.relocated_image[0] - MODULE
         joystick = self.report["features"]["menu_joystick"]
         entry = int(joystick["handler"], 16) + delta
-        preference = self.relocated_image[0] + HEADER + 4 * AF_SLOTS + 25 * 4
+        preference = self.relocated_image[0] + HEADER + 4 * self.slots + 25 * 4
         self.assertEqual(cpu.mem_read(preference, 2), bytes(2))
 
         stop, report, stack, pages, root, editor = (0x20000000 + i * 0x100 for i in range(6))
@@ -1407,7 +2334,14 @@ class PhotoAFCardTests(unittest.TestCase):
             self.assertEqual(cpu.reg_read(UC_ARM_REG_PC), until)
             return cpu.reg_read(UC_ARM_REG_R0)
 
+        raw_edges = []
+        close_requests = []
+
         def native(machine, address, *_):
+            if address == 0x1038619A:
+                close_requests.append(address)
+            if address in (0x10203D02, 0x10203D10, 0x10203D1E):
+                raw_edges.append((address, machine.reg_read(UC_ARM_REG_R0)))
             if address == 0x104065B0:
                 self.assertEqual(machine.reg_read(UC_ARM_REG_R0), 0x568)
                 put(photo_area, machine.reg_read(UC_ARM_REG_R1))
@@ -1415,7 +2349,8 @@ class PhotoAFCardTests(unittest.TestCase):
             machine.reg_write(UC_ARM_REG_R0, result)
             machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
 
-        for address in (0x104065B0, 0x103FF4C4, 0x103FF62E, 0x101B4A84):
+        for address in (0x104065B0, 0x103FF4C4, 0x103FF62E, 0x101B4A84,
+                        0x10203D02, 0x10203D10, 0x10203D1E, 0x1038619A):
             cpu.hook_add(UC_HOOK_CODE, native, begin=address, end=address)
 
         def receive(button_byte, follow_byte=0):
@@ -1507,6 +2442,35 @@ class PhotoAFCardTests(unittest.TestCase):
         call("z7_custom_wide_select_c2")
         call(0x101D61EE, 0x568, 6, until=0x101D61F8)  # Different area deselects C2.
         self.assertEqual(call("z7_custom_wide_selected"), 0)
+
+        # Exercise the original five-byte decoder, including its separate
+        # post-publication AF notification. A held half-press may become a
+        # full press after the picker has already closed.
+        cpu.mem_map(0xA2023000, 4096)
+        cpu.mem_write(0xA1815CDC, b"\x0d")
+        cpu.mem_write(0xA18237C6, b"\x00")
+        cpu.mem_write(0xA182E00C, b"\x3f")
+        cpu.mem_write(0xA20235A8, b"\x22")
+        # This input-only replay has no active GUI surface.
+        cpu.mem_write(0x103FA36A, bytes.fromhex("00207047"))
+        self.assertEqual(receive(1)[:2], (0, 0))
+        self.assertEqual(close_requests, [0x1038619A])
+        self.assertEqual(raw_edges, [])
+        call("z7_card_i_af_close")
+        cpu.mem_write(0xA1815CDC, b"\x09")
+        self.assertEqual(receive(3)[:2], (0, 0))
+        self.assertEqual(receive(0)[:2], (0, 0))
+        self.assertEqual(raw_edges, [])
+        self.assertEqual(receive(1)[0], 0x80000000)
+        receive(0)
+        self.assertEqual(raw_edges, [(0x10203D02, 1), (0x10203D02, 0)])
+        raw_edges.clear()
+        cpu.mem_write(0xA1815CDC, b"\x0d")
+        self.assertEqual(receive(0x07)[:2], (0, 0x2000))
+        self.assertEqual(len(close_requests), 2)
+        self.assertEqual(raw_edges, [])
+        call("z7_card_i_af_close")
+        receive(0)
 
         put(photo_area, 4)
         icons = self.feature["icons"]

@@ -114,6 +114,12 @@ int check_module(const uint8_t *data, uint32_t file_size, const uint8_t *contrac
     if (payload < CODE_OFFSET + 4 - HEADER_BYTES || payload > size - HEADER_BYTES)
         return 0;
     uint32_t end = HEADER_BYTES + payload;
+#if CARD_MAX_FILE > CARD_DISPLAY_STATE
+    /* A larger staging file can include more fixups. Only the image prefix
+     * is copied into the ABI's existing runtime image and display layout. */
+    if (end > CARD_DISPLAY_STATE)
+        return 0;
+#endif
     if (little32(data) != 0x5041375a || little32(data + 4) != (HEADER_BYTES << 16 | CARD_ABI)
         || count != little32(contract + DIGEST_BYTES) || count > SLOTS)
         return 0;

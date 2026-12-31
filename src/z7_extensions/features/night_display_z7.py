@@ -21,7 +21,7 @@ def install(plan, settings, labels):
             preference=pref, on_marker=1, pointer=pointer, clear_gesture=False,
             defer_getter=True, choices=((0x7A83, "on", 1), (0x7A86, "off", 0)),
             apply=entries["night_set_red"] if key == "red_night" else None)
-        info.update(row=len(settings) + 1, preference=hex(pref), control=title + 1)
+        info.update(row=len(settings) + 2, preference=hex(pref), control=title + 1)
         settings.append((page, title, title + 1, pref, 0, 1, 0))
         pages.append((page, pointer, template))
 

@@ -54,6 +54,9 @@ def install(plan, labels):
 
     enabled, live, removed = (options + index * 4 for index in (6, 7, 8))
     bind_press = plan.photo_af_entries["z7_card_bind_f2_press"]
+    release = hasattr(plan, "hpp_state")
+    release_icon = 0x11ED
+    release_label = 0x7AF0
     icons = (OK_ICON, plan.f2_cycle_icon)
     layout_writes = []
 
@@ -123,6 +126,7 @@ def install(plan, labels):
     # Leave the button bitmap to the original painter and replace the value.
     hook(0x104F07FA, 10, "Draw the custom assignment in the overview tile value slot", f"""
         push {{r0,r1}}; ldr r0,[r0]; {invoke(assignment)} cbz r0,stock;
+        {f"cmp r0,#3; movw r1,#{release_icon}; beq query;" if release else ""}
         cmp r0,#1; movw r1,#{icons[0]}; beq query; movw r1,#{icons[1]};
         query: str r1,[sp,#4]; ldr r0,[sb,#0x24]; mov r1,r5; movs r2,#0;
         {invoke(0x103FCF5C)} ldr r1,[sp,#4]; add sp,#8; {tail(0x104F092E)}
@@ -130,6 +134,7 @@ def install(plan, labels):
     """, fallback=True)
     hook(0x104F02E8, 8, "Name the custom assignment under the selected button heading", f"""
         ldr r0,[r7]; {invoke(assignment)} cbz r0,original;
+        {f"cmp r0,#3; movw sb,#{release_label}; beq label;" if release else ""}
         cmp r0,#1; movw sb,#{OK}; beq label; movw sb,#{CYCLE};
         label: {tail(0x104F03BE)}
     """, fallback=True)
@@ -179,6 +184,27 @@ def install(plan, labels):
                 for v, after in ((0x239, 0), (0x252, 0x10405009), (0x25F, 0))
             })
 
+    shared_events = {}
+    def binding_event(template, button, choice):
+        if release:
+            if choice in shared_events:
+                return shared_events[choice]
+            identify = f"""
+                push {{r4,lr}}; {invoke(0x104061EC)} ldrh r1,[r0,#2];
+                movs r0,#0; movw r2,#0x162; cmp r1,r2; beq bind;
+                movs r0,#1; movw r2,#0x165; cmp r1,r2; beq bind;
+                movs r0,#2;
+                bind: pop.w {{r4,lr}};
+            """
+        else:
+            identify = f"movs r0,#{button};"
+        handler = _assemble(plan, f"{identify} movs r1,#{choice}; {tail(bind_press)}")
+        event = _events(plan, template, 16, {
+            key: (key, handler | 1, 0, 0x3A1) for key in (0x239, 0x25F)
+        })
+        shared_events[choice] = event
+        return event
+
     for button, (obj_addr, prop, group, mark, select, position, nav, nav_size,
                  moves, redraws) in enumerate(BUTTONS):
         obj = im.words(obj_addr, 11)
@@ -201,11 +227,7 @@ def install(plan, labels):
         for i, label in enumerate((OK, CYCLE)):
             control = controls[i]
             row = rows[prototype]
-            handler = _assemble(plan, f"movs r0,#{button}; movs r1,#{i + 1}; {tail(bind_press)}")
-            event = _events(plan, events[prototype], 16, {
-                0x239: (0x239, handler | 1, 0, 0x3A1),
-                0x25F: (0x25F, handler | 1, 0, 0x3A1),
-            })
+            event = binding_event(events[prototype], button, i + 1)
             rows.insert(insertion + i, (label, 0xFFFF, row[2], row[3], 0x1001, icons[i], control))
             events.insert(insertion + i, event)
             info.insert(insertion + i, (control, label, icons[i], *info[prototype][3:]))
@@ -213,6 +235,16 @@ def install(plan, labels):
         if group != 4:
             install_dial_children(rows, events, DIALS, group * 3, prop, press_index=3 + button)
 
+        release_mark = ""
+        if release:
+            # Append inside the dial group immediately before None.
+            control = 0x7B50 + button
+            event = binding_event(events[prototype], button, 3)
+            assert rows[-1][0] == 0x282
+            rows.insert(-1, (release_label, 0xFFFF, *rows[-2][2:4], 0x1001, release_icon, control))
+            events.insert(-1, event)
+            info.insert(-1, (control, release_label, release_icon, *info[-2][3:]))
+            release_mark = f"cmp r0,#3; movw r4,#{control}; beq selected;"
         sections = [i for i, row in enumerate(rows) if row[3] == 0x13]
         geometries = {None: 0x13D, 0: 0x13C, 5: 0x140}
         for index, entry in enumerate(info):
@@ -226,11 +258,12 @@ def install(plan, labels):
         expanded = plan.alloc(b"".join(_words(*entry) for entry in info))
         switch_ram(group_pointer, _words(expanded), "f2 native navigation metadata")
         switch_ram(obj[10] + 12, _words(plan.alloc(b"".join(_words(*row) for row in rows)),
-                   plan.alloc(_words(*events)), meta[5] + 2), "f2 rows and dispatch")
+                   plan.alloc(_words(*events)), meta[5] + 2 + int(release)), "f2 rows and dispatch")
 
         hook(mark, 4, "Select the stored custom press assignment", f"""
             {invoke(0x103E53A2)}
             {constant('r0', choice)} ldr r0,[r0]; cbz r0,stock;
+            {release_mark}
             cmp r0,#1; movw r4,#{controls[0]}; beq selected; movw r4,#{controls[1]};
             selected: {tail(select)}
             stock: {tail(mark + 4)}
@@ -249,7 +282,7 @@ def install(plan, labels):
             {tail(geometry_site + 12)}
         """)
         hook(nav, nav_size, "Search the expanded f2 row list", f"""
-            {constant('r0', expanded)} movs r1,#{count + 2}; movs r2,#20; movs r3,#0;
+            {constant('r0', expanded)} movs r1,#{len(rows)}; movs r2,#20; movs r3,#0;
             {tail(0x104F0A6C)}
         """)
         for direction, site, redraw in zip((-1, 1), moves, redraws):

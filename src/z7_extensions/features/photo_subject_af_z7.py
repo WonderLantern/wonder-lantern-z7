@@ -27,8 +27,16 @@ def prepare(plan, llvm_bin):
     finally:
         sys.path.remove(str(scripts))
 
+    rows = H_MENU_ROWS + int(plan.burst_hpp)
+    if plan.burst_hpp:
+        plan.hpp_state = plan.alloc(bytes(24))
+        plan.hpp_enabled = plan.hpp_state + 20
+        plan.hpp_entries = {name: plan.alloc(bytes(8)) for name in
+                            ("hpp_apply", "hpp_sync", "hpp_changed", "hpp_step", "hpp_dial", "hpp_set_enabled")}
     plan.photo_af_editor_rows = plan.alloc(bytes(4 * 28))
-    state = plan.module_base + AF_DISPLAY_STATE + 0x1000
+    state = plan.module_base + getattr(plan, "af_display_state", AF_DISPLAY_STATE) + 0x1000
+    # The AF linker checks its NOLOAD section ends before this private buffer.
+    plan.config_buffer = state + 0x1000 - 1600
     adapters = compile_module(plan, llvm_bin, beta_only=True, bird=True, custom_wide=True,
                               card_ram=state, legacy_wide=plan.card_preferences[wide.PREFERENCE])
     plan.photo_af_entries = entries = compile_pipeline(plan, llvm_bin, bird=True, custom_wide=True,
@@ -43,14 +51,19 @@ def prepare(plan, llvm_bin):
     ):
         plan.photo_af_hooks.append(Hook(site, bytes.fromhex(original), entries[function]))
     plan.photo_af_icons = icon_descriptors(plan)
-    first_bitmap, bitmap_count = firmware.bitmap_ids(H_MENU_ROWS)
+    first_bitmap, bitmap_count = firmware.bitmap_ids(rows, True)
     first = first_bitmap + bitmap_count
     from . import f2_z7
     plan.photo_af_live_icons = first + len(plan.photo_af_icons)
     plan.photo_af_icons.extend(live_icon_descriptors(plan))
     f2_z7.install_icon(plan, first)
+    if getattr(plan, "xpan_native", False):
+        xpan_z7.prepare(plan, first)
     plan.subject_eye_plus_icon = _append_subject_icon(plan, "a4-eye-plus.png", first)
     plan.subject_bird_icon = _append_subject_icon(plan, "a4-bird.png", first)
+    if hasattr(plan, "hpp_state"):
+        from . import release_z7
+        release_z7.prepare(plan, first)
     plan.features["photo_subject_af"] = install(plan, entries, card_icons=(first, first + 1))
     plan.features["photo_subject_af"].update(
         functions={name: hex(value) for name, value in entries.items()},
@@ -59,7 +72,7 @@ def prepare(plan, llvm_bin):
         live_icons=list(range(plan.photo_af_live_icons, plan.photo_af_live_icons + 4)),
         subject_icons=dict(eye_plus=plan.subject_eye_plus_icon, bird=plan.subject_bird_icon),
     )
-    plan.features["photo_subject_af"]["expected_menu_rows"] = H_MENU_ROWS
+    plan.features["photo_subject_af"]["expected_menu_rows"] = rows
 
 
 def _append_subject_icon(plan, name, first):
@@ -76,7 +89,7 @@ def install_settings(plan, settings, labels):
 
     labels.update(LABELS)
     labels.update({
-        0x7A80: (0x291, "Enable new AF detection models", "启用新AF侦测模型"),
+        0x7A80: (0x291, "Enable new AF detection models", "新AF侦测模型"),
         0x7A81: (0x775, "Face and eye detection - enhanced", "脸部和眼部侦测-增强"),
         0x7A82: (0x775, "Bird detection", "鸟类侦测"),
         0x7A83: (0x232, "On", "开启"),
@@ -97,13 +110,16 @@ def install_settings(plan, settings, labels):
             preference=pref, on_marker=1, pointer=pointer, clear_gesture=False,
             defer_getter=True, choices=options, apply=entries[setter],
         )
-        info.update(parent_control=control, position=len(settings) + 1)
+        info.update(parent_control=control, position=len(settings) + 2)
         plan.features["photo_subject_af"].setdefault("h_settings", {})[key] = info
         settings.append((page, label, control, pref, 0, 1, 0))
         pages.append((page, pointer, template))
     pages.append(wifi_5ghz_z7.install_menu(plan, settings, labels))
     pages.extend(night_display_z7.install(plan, settings, labels))
     pages.append(xpan_z7.install(plan, settings, labels))
+    if hasattr(plan, "hpp_state"):
+        from . import release_z7
+        pages.append(release_z7.install_menu(plan, settings, labels))
     if len(settings) != plan.features["photo_subject_af"]["expected_menu_rows"]:
         raise ValueError("The h menu allocation does not match the C1/C2 icon IDs")
     pages.append(_install_size_editor(plan, labels))

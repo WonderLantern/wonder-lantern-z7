@@ -1,7 +1,7 @@
 """Optional LCD and EVF frame hold for the C 3.80 photo display."""
 from ..assembly import constant, invoke
 from ..card_plan import Hook, relocate
-from ..card_relocation import AF_IMAGE_CAPACITY
+from ..card_relocation import AF_STATE_BYTES
 from .grid_z7 import tail
 from .iso_double_click_menu_z7 import _assemble
 
@@ -19,7 +19,14 @@ def install(plan, evf=False):
     plan.hold_bytes = buffer_size(evf)
     if plan.image.words(0x106159F4, 4) != (0x20140110, 0x20142110, 0x20143110, 0x20141220):
         raise ValueError("Unexpected LCD plane controls")
-    state = plan.alloc(bytes(24))
+    burst = hasattr(plan, "hpp_state")
+    if burst:
+        # C 3.80 property descriptors for self-timer, continuous and speed.
+        for address, ram in ((0x114D0A1C, 0xA24E1B80), (0x114D0C0C, 0xA24E2E20),
+                             (0x114D0C1C, 0xA24E2E24)):
+            if plan.image.words(address, 3) != (7, 4, ram):
+                raise ValueError("Unexpected release mode property")
+    state = plan.alloc(bytes(40 if burst else 24))
     entry = plan.alloc(bytes(8))
     plan.hold_entries = {"frame_hold": entry}
     plan.hold_state = state
@@ -61,5 +68,8 @@ def install(plan, evf=False):
     plan.features["frame_hold"] = dict(sites=[hex(h.site) for h in hooks], output="LCD + EVF" if evf else "rear LCD",
                                        evf=evf, edge_marks=True,
                                        state=hex(state), frame_bytes=plan.hold_bytes,
-                                       frame_offset=AF_IMAGE_CAPACITY, camera_verified=False)
+                                       frame_offset=plan.af_display_state + AF_STATE_BYTES, camera_verified=False)
+    if burst:
+        plan.features["frame_hold"].update(mark_layer="NV12 + HUD fallback", modes=["H+", "H++"],
+                                           enabled_by="burst_hpp")
     return hooks

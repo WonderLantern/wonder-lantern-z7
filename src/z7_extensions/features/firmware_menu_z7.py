@@ -22,6 +22,10 @@ NOTICE_URL = "https://github.com/WonderLantern/Wonder-Lantern-z7"
 NOTICE_URL_ROOT, NOTICE_REPOSITORY = NOTICE_URL.rsplit("/", 1)
 LAST_ITEM_BADGE = 13
 FIRST_BITMAP = 0x1505
+MASTER_PAGE, MASTER_LABEL, MASTER_CONTROL = 0x1C92, 0x7AF6, 0x7AF7
+# Record 55 padding between properties 0x1185 and 0x1186. ABI 8 stores
+# the ISO shortcut in Z7CONFIG.DAT. Its old 0xB75A marker stays disabled.
+MASTER_PREF, MASTER_ON = 0xA24F2DD6, 0x574C
 GRID_STATUS = 0xFFFF
 SETTINGS_TITLE = ("WonderLantern Settings", "WonderLantern设置")
 CARD_LABELS = {
@@ -40,8 +44,8 @@ RESIDENT_LABELS = {
 }
 
 
-def bitmap_ids(rows):
-    return FIRST_BITMAP + 1, 2 * rows + 3
+def bitmap_ids(rows, master=False):
+    return FIRST_BITMAP + 1 + 2 * master, 2 * rows + 3
 
 
 def _install_badges(plan, first, names, *, resident_for=None, extra=()):
@@ -78,11 +82,11 @@ def _install_badges(plan, first, names, *, resident_for=None, extra=()):
     return table
 
 
-def _notice_page(plan, obj, base_meta, title, pointer, *, abi7=False):
+def _notice_page(plan, obj, base_meta, title, pointer, *, versioned=False):
     from .iso_double_click_menu_z7 import _words
 
     labels = (0xFFFF, NOTICE_MESSAGE, NOTICE_URL_PREFIX, NOTICE_URL_REPO, NOTICE_VERSION)
-    if abi7:
+    if versioned:
         labels += (NOTICE_APP_VERSION,)
     # Keep the native selection on an invisible first row. The body uses the
     # normal white text color and omits the selection outline and value cells.
@@ -90,7 +94,7 @@ def _notice_page(plan, obj, base_meta, title, pointer, *, abi7=False):
     if plan.image.words(absent, 2 * len(labels)) != (0xFFFFFFFF,) * (2 * len(labels)):
         raise ValueError("Unexpected native layout for unused fields")
     text = plan.alloc(_words(0xFFFFFFFF, 0xFFFFFFFF) + b"".join(
-        struct.pack("<4H", 78, top, 702, top + 40) for top in ((106, 156, 200, 294, 338) if abi7 else (106, 156, 200, 294))))
+        struct.pack("<4H", 78, top, 702, top + 40) for top in ((106, 156, 200, 294, 338) if versioned else (106, 156, 200, 294))))
     geometry = plan.alloc(_words(len(labels), absent, text, absent))
     rows = plan.alloc(b"".join(_words(label, 0xFFFF, 0xFFFF, 1, 0x1000, 0, NOTICE_CONTROL + i)
                                for i, label in enumerate(labels)))
@@ -181,6 +185,27 @@ def install_category(plan):
     return obj, meta, original_dispatch
 
 
+def _master_row():
+    from .iso_double_click_menu_z7 import _words
+    return _words(MASTER_LABEL, 0xFFFF, MASTER_LABEL, 1, 0x1805, 0, MASTER_CONTROL)
+
+
+def _master_render(plan):
+    from .iso_double_click_menu_z7 import _assemble
+    return _assemble(plan, f"""
+        push {{r4-r8,lr}}; mov r4,r0; movw r1,#{MASTER_CONTROL}; {invoke(0x10402B96)}
+        cmp r0,#0; blt done; mov r5,r0;
+        {constant('r0', MASTER_PREF)} ldrh r0,[r0]; movw r1,#{MASTER_ON};
+        movw r7,#{FIRST_BITMAP+1}; movs r6,#0xd1; cmp r0,r1; bne draw;
+        adds r7,#1; adds r6,#1;
+        draw: mov r8,r6;
+        {_draw_number('r5', 'r7')}
+        ldr r0,[r4,#36]; mov r1,r5; movs r2,#0; {invoke(0x103FCF5C)}
+        cbz r0,done; mov r1,r8; {invoke(0x103FB344)}
+        done: movs r0,#0; pop {{r4-r8,pc}};
+    """)
+
+
 def install_resident(card):
     from ..card_plan import RESIDENT_MENU_OFFSET, RESIDENT_NOTICE_OFFSET, WORKSPACE
     from .iso_double_click_menu_z7 import _assemble, _install_page_resolver, _words, install_labels
@@ -189,22 +214,64 @@ def install_resident(card):
     labels = dict(RESIDENT_LABELS)
     if card.af_module:
         labels.update(notice_versions())
-    install_labels(plan, labels, (FIRST_BITMAP, 1), resident_for=card)
-    _install_badges(plan, FIRST_BITMAP, [("h", 36)], resident_for=card)
+        labels[MASTER_LABEL] = (0x291, "Enable WonderLantern extensions", "启用WonderLantern扩展功能")
+    names = [("h", 36)]
+    if card.af_module:
+        names.extend([("h0", 36), ("h0-star", 36)])
+    install_labels(plan, labels, (FIRST_BITMAP, len(names)), resident_for=card)
+    _install_badges(plan, FIRST_BITMAP, names, resident_for=card)
     obj, meta, original_dispatch = install_category(plan)
-    open_notice = _assemble(plan, f"movs r0,#2; movw r1,#{NOTICE_PAGE}; {tail(0x10404C42)}")
-    dispatch = _entry(plan, original_dispatch[-1], open_notice)
-    settings = _settings_page(plan, obj, meta, [_notice_row()], dispatch)
+    rows = [_notice_row()]
+    extra_pages = []
+    render = 0
+    if card.af_module:
+        from .iso_double_click_menu_z7 import _install_page
+        pointer = WORKSPACE + 56
+        plan.master_activate = plan.alloc(bytes(8))
+        apply = _assemble(plan, f"""
+            push {{r4,lr}}; mov r4,r0;
+            {constant('r2', MASTER_PREF)} ldrh r1,[r2]; cmp r1,r0; beq saved;
+            strh r0,[r2]; dmb ish; {invoke(preferences.save_target(plan))}
+            saved: cbz r4,done;
+            {constant('r2', WORKSPACE)} movs r1,#0; str r1,[r2];
+            {invoke(plan.master_activate)}
+            done: pop {{r4,pc}};
+        """)
+        info, template = _install_page(
+            plan, page=MASTER_PAGE, label_id=MASTER_LABEL, controls_ids=(0x7AF8, 0x7AF9),
+            preference=MASTER_PREF, on_marker=MASTER_ON, pointer=pointer,
+            clear_gesture=False, defer_getter=True, apply=apply)
+        extra_pages.append((MASTER_PAGE, pointer, template))
+        rows.append(_master_row())
+        card.master_render = _master_render(plan)
+        render = card.master_render | 1
+        info.update(control=MASTER_CONTROL, row=1, preference=hex(MASTER_PREF), on_marker=hex(MASTER_ON),
+                    render=hex(card.master_render), journal_record=55)
+        card.features["master_switch"] = info
+        select = _assemble(plan, f"""
+            push {{r4,lr}}; {invoke(0x104061EC)} cbz r0,done;
+            ldrh r1,[r0,#22]; ldrh r0,[r0,#24]; adds r0,r1;
+            movw r1,#{NOTICE_PAGE}; cbz r0,open; movw r1,#{MASTER_PAGE};
+            open: movs r0,#2; pop.w {{r4,lr}}; {tail(0x10404C42)}
+            done: pop {{r4,pc}};
+        """)
+        dispatch = _entry(plan, original_dispatch[-1], select)
+    else:
+        open_notice = _assemble(plan, f"movs r0,#2; movw r1,#{NOTICE_PAGE}; {tail(0x10404C42)}")
+        dispatch = _entry(plan, original_dispatch[-1], open_notice)
+    settings = _settings_page(plan, obj, meta, rows, dispatch, render)
     title = list(plan.image.words(meta[2], 16))
-    notice = _notice_page(plan, obj, meta, title, WORKSPACE + RESIDENT_NOTICE_OFFSET, abi7=card.af_module)
-    _install_page_resolver(plan, [(PAGE, WORKSPACE + RESIDENT_MENU_OFFSET, settings), notice], resident_for=card)
+    notice = _notice_page(plan, obj, meta, title, WORKSPACE + RESIDENT_NOTICE_OFFSET, versioned=card.af_module)
+    _install_page_resolver(plan, [(PAGE, WORKSPACE + RESIDENT_MENU_OFFSET, settings), notice, *extra_pages], resident_for=card)
 
 
 def notice_versions(version=None):
+    from ..card_relocation import AF_ABI
+
     app = (f"Z7APP.BIN version: {version}", f"Z7APP.BIN版本：{version}") if version else (
         "Z7APP.BIN is not loaded", "未加载Z7APP.BIN")
     return {
-        NOTICE_VERSION: (0x291, "Loader version: ABI 7", "加载器版本：ABI 7"),
+        NOTICE_VERSION: (0x291, f"Loader version: ABI {AF_ABI}", f"加载器版本：ABI {AF_ABI}"),
         NOTICE_APP_VERSION: (0x291, *app),
     }
 
@@ -215,16 +282,19 @@ def install(plan, settings):
     obj, meta = _category(plan)
     if len(settings) > LAST_ITEM_BADGE:
         raise ValueError("Firmware settings exceed the available numbered badges")
-    first_bitmap, bitmap_count = bitmap_ids(len(settings))
-    names = [*((f"h{i}", 36) for i in range(1, len(settings) + 1)),
-             *((f"h{i}-star", 36) for i in range(1, len(settings) + 1)),
+    first_bitmap, bitmap_count = bitmap_ids(len(settings), plan.af_module)
+    badges = list(range(1, len(settings) + 1))
+    if getattr(plan, "burst_hpp", False):
+        badges[-1] = 13
+    names = [*((f"h{i}", 36) for i in badges),
+             *((f"h{i}-star", 36) for i in badges),
              *((f"h-grid-{i}", 72) for i in (4, 3, 2))]
     extra = getattr(plan, "photo_af_icons", ())
     bitmap_table = (_install_badges(plan, first_bitmap, names, extra=extra)
                     if extra else _install_badges(plan, first_bitmap, names))
     original_dispatch = plan.image.words(meta[4], 8)
 
-    page_ids = (NOTICE_PAGE, *(setting[0] for setting in settings))
+    page_ids = (NOTICE_PAGE, *((MASTER_PAGE,) if plan.af_module else ()), *(setting[0] for setting in settings))
     pages = plan.alloc(struct.pack(f"<{len(page_ids)}H", *page_ids))
     open_setting = _assemble(plan, f"""
         push {{r4,lr}}; {invoke(0x104061EC)} cbz r0,done;
@@ -237,18 +307,22 @@ def install(plan, settings):
     """)
     row_dispatch = _entry(plan, original_dispatch[-1], open_setting)
     rows = [_notice_row()]
+    if plan.af_module:
+        rows.append(_master_row())
     positions = {}
     render_data = []
     for index, (_, label, control, pref, default, on, off) in enumerate(settings):
         flags = 0x1801 if on in (None, GRID_STATUS) else 0x1805
         rows.append(_words(label, 0xFFFF, label, 1, flags, 0, control))
-        positions[control] = index + 1
+        positions[control] = len(rows) - 1
         render_data.append(struct.pack("<I2H2BH", preferences.address(plan, pref), control,
                                        first_bitmap + index, default, off, on or 0))
     values = plan.alloc(b"".join(render_data))
     first_grid_bitmap = first_bitmap + 2 * len(settings)
     render = _assemble(plan, f"""
-        push.w {{r4-r8,sb,sl,lr}}; mov r4,r0; {constant('sb', values)}
+        push.w {{r4-r8,sb,sl,lr}}; mov r4,r0;
+        {invoke(plan.master_render) if plan.af_module else ""}
+        {constant('sb', values)}
         add.w sl,sb,#{12 * len(settings)};
         row:
         ldrh r1,[sb,#4]; mov r0,r4; {invoke(0x10402B96)}

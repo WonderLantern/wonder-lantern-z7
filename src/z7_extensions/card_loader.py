@@ -10,7 +10,7 @@ from .assembly import assemble, branch_w, constant as c, invoke as call, jump
 from .card_plan import ABI, HEADER, MAX_FILE, MODULE, WORKSPACE, relocate
 from .card_plan import RESIDENT_MENU_OFFSET, RESIDENT_NOTICE_OFFSET
 from .card_relocation import DISPLAY_STATE, DISPLAY_STATE_BYTES, IMAGE_CAPACITY
-from .card_relocation import AF_ABI, AF_SLOTS, AF_MAX_FILE, AF_DISPLAY_STATE, AF_STATE_BYTES, AF_IMAGE_CAPACITY
+from .card_relocation import AF_ABI, AF_SLOTS, AF_MAX_FILE, AF_DISPLAY_STATE, AF_STATE_BYTES
 from .features import grid_z7
 from .features.grid_z7 import tail
 from .plan import Plan
@@ -18,6 +18,8 @@ from .plan import Plan
 CARD_NAME = "Z7APP.BIN"
 CARD_PATH = b"A:\\Z7APP.BIN\0"
 STATE = 0xA1833558
+FULL_PRESS = 0xA18B89E4
+RELEASE_REQUESTS = 0x10061574
 READY, BUSY, ACTIVE = 1, 2, 3
 OPEN, READ, CLOSE, RAW_CLOSE = 0x102D8566, 0x102D86D8, 0x102D85F2, 0x1027BFCC
 PATH, CLEAR, SUCCESS = 0x102D8562, 0x10170A80, 0x04390080
@@ -30,7 +32,7 @@ CACHED_HEAP_START, CACHED_HEAP_END = 0xA2A50000, 0xA9200000
 ACTIVE_IMAGE = WORKSPACE + 12
 
 
-def verifier_code(address, clang, lld, abi=ABI):
+def verifier_code(address, clang, lld, abi=ABI, *, af_slots=AF_SLOTS, af_file_limit=AF_MAX_FILE, af_display_state=AF_DISPLAY_STATE):
     af = abi == AF_ABI
     with tempfile.TemporaryDirectory(prefix="z7-app-verify-") as temporary:
         work = Path(temporary)
@@ -40,9 +42,9 @@ def verifier_code(address, clang, lld, abi=ABI):
             subprocess.run([clang, "--target=arm-none-eabi", "-mcpu=cortex-a15",
                             "-mthumb", "-mfloat-abi=soft", "-Os", "-ffreestanding", "-fno-builtin",
                             "-Wall", "-Wextra", "-Werror",
-                            f"-DCARD_ABI={abi}", f"-DCARD_DISPLAY_STATE={AF_DISPLAY_STATE if af else DISPLAY_STATE}",
+                            f"-DCARD_ABI={abi}", f"-DCARD_DISPLAY_STATE={af_display_state if af else DISPLAY_STATE}",
                             f"-DCARD_DISPLAY_STATE_BYTES={AF_STATE_BYTES if af else DISPLAY_STATE_BYTES}",
-                            *([f"-DCARD_SLOTS={AF_SLOTS}", f"-DCARD_MAX_FILE={AF_MAX_FILE}"] if af else []),
+                            *([f"-DCARD_SLOTS={af_slots}", f"-DCARD_MAX_FILE={af_file_limit}"] if af else []),
                             "-c", Path(__file__).with_name(filename),
                             "-o", obj], check=True)
             objects.append(obj)
@@ -63,7 +65,8 @@ SECTIONS {{
         return binary.read_bytes()
 
 
-def build_loader(stock, hooks, contract_data, clang, lld, *, resident=None, abi=ABI, frame_bytes=0):
+def build_loader(stock, hooks, contract_data, clang, lld, *, resident=None, abi=ABI, frame_bytes=0,
+                 af_slots=AF_SLOTS, af_file_limit=AF_MAX_FILE, af_display_state=AF_DISPLAY_STATE):
     plan = Plan(stock) if resident is None else resident
     image = plan.image
     if (image.read(STATE, 4) != bytes(4)
@@ -75,10 +78,10 @@ def build_loader(stock, hooks, contract_data, clang, lld, *, resident=None, abi=
     auto_state = WORKSPACE
     cached = abi != ABI
     af = abi == AF_ABI
-    capacity = AF_IMAGE_CAPACITY + frame_bytes if af else IMAGE_CAPACITY
-    file_limit = AF_MAX_FILE if af else MAX_FILE
+    capacity = af_display_state + AF_STATE_BYTES + frame_bytes if af else IMAGE_CAPACITY
+    file_limit = af_file_limit if af else MAX_FILE
     heap_end = auto_state + 64
-    verifier_data = verifier_code(plan.address, clang, lld, abi)
+    verifier_data = verifier_code(plan.address, clang, lld, abi, af_slots=af_slots, af_file_limit=af_file_limit, af_display_state=af_display_state)
     verifier = plan.alloc(verifier_data)
     if cached:
         verifier, move = struct.unpack_from('<II', verifier_data)
@@ -123,10 +126,12 @@ def build_loader(stock, hooks, contract_data, clang, lld, *, resident=None, abi=
         cache_end = "ldr r1,[sp,#40]; add r1,r7;"
         if af:
             prepare += release_staging.replace("no_staging", "loaded_staging")
-            cache_end = f"{c('r1', AF_IMAGE_CAPACITY)} add r1,r7;"
+            cache_end = f"{c('r1', af_display_state + AF_STATE_BYTES)} add r1,r7;"
         finish_image = f"{c('r1', ACTIVE_IMAGE)} str r7,[r1];"
         discard = f"reject_image: mov r0,r6; {call(FREE)} b retry;"
     reject = 'reject_image' if cached else 'retry'
+    if af:
+        initialize_extra += "str r0,[r1,#56];"
     initialize = add("initialize", f"""
         {c('r1', state)} movs r0,#{READY}; str r0,[r1];
         {c('r1', auto_state)} movs r0,#0; str r0,[r1]; str r0,[r1,#4]; str r0,[r1,#8];
@@ -136,8 +141,17 @@ def build_loader(stock, hooks, contract_data, clang, lld, *, resident=None, abi=
         {c('r1', grid_z7.CURSOR)} {c('r0', heap_end)} str r0,[r1];
         {c('r0', MODULE)} pop.w {{r4,lr}}; {tail(0x101E3BB8)}
     """)
+    gate = ""
+    if af:
+        from .features.firmware_menu_z7 import MASTER_PREF, MASTER_ON
+
+        gate = f"""
+            {c('r0', MASTER_PREF)} ldrh r0,[r0]; movw r1,#{MASTER_ON};
+            cmp r0,r1; bne done;
+        """
     load = add("load", f"""
         push {{r4-r8,lr}}; sub sp,#{frame}; {c('r4', state)}
+        {gate}
         claim: ldrex r0,[r4]; cmp r0,#{READY}; bne done_exclusive;
         movs r0,#{BUSY}; strex r1,r0,[r4]; cmp r1,#0; bne claim; dmb ish;
         mov r0,sp; movs r1,#48; {call(CLEAR)}
@@ -180,12 +194,24 @@ def build_loader(stock, hooks, contract_data, clang, lld, *, resident=None, abi=
         msr APSR_nzcvq,r4; pop.w {{r0-r5,r12,pc}};
     """)
 
+    if af:
+        plan.put(plan.master_activate, jump(plan.master_activate, activate))
+
     # Run from the native shooting-monitor battery draw, like the widget entry
     # in the reference project. Do not read media from the early heap hook.
     attempts = 32 if af else AUTO_ATTEMPTS
+    # Nikon combines the current release mask and the pending halfword.
+    if af and image.read(RELEASE_REQUESTS, 10) != bytes.fromhex("f3498868098a08437047"):
+        raise ValueError("Unexpected Z7 shutter request reader")
+    skip_capture = f"""
+        {c('r0', FULL_PRESS)} ldr r0,[r0]; cbnz r0,done;
+        {call(RELEASE_REQUESTS)} cbnz r0,done;
+    """ if af else ""
     auto = add("auto", f"""
         push.w {{r0-r5,r12,lr}}; sub sp,#8; mrs r4,apsr;
         {c('r0', state)} ldr r0,[r0]; cmp r0,#{READY}; bne done;
+        {gate}
+        {skip_capture}
         {c('r5', auto_state)} ldr r0,[r5]; cmp r0,#{attempts}; bhs done;
         mov r0,sp; {call(CLOCK)}
         ldr r1,[sp,#4]; ldr r0,[r5]; cbz r0,attempt;

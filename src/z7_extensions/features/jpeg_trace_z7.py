@@ -11,12 +11,23 @@ from .grid_z7 import tail
 
 FILE_NAME = "Z7JPG.LOG"
 CAPACITY, RECORD_BYTES = 64, 64
-MAGIC, VERSION, FOOTER = 0x474C375A, 1, 0x444E4537
+MAGIC, VERSION, FOOTER = 0x474C375A, 2, 0x444E4537
 HEADER = struct.Struct("<8I")
 SITES = (
     (0x100A2FE6, "2de9f041012605460021", "submit", "mov r1,r4; mov r2,lr;"),
     (0x100A2F96, "10b5d1f8dc000c46b0b1", "complete", "mov r0,r1;"),
     (0x1026FB52, "8e486946801e0ff0b8fe", "saved", "mov r0,r10; mov r1,r8; mov r2,r9;"),
+    (0x1026FD2A, "5845804601d0032507e0", "object_write", "mov r1,r10; mov r2,r9; add r3,sp,#40;"),
+    (0x1026FDD4, "28b1584501d1022608e0", "direct_write", "mov r1,r9; mov r2,r4; add r3,sp,#40;"),
+)
+
+
+AREA_SITES = (
+    (0x1023B83A, "d6f8e81000220b1820691146", "preview", "ldr r1,[sp,#28]; mov r2,r6; mov r3,r4;"),
+    (0x10241698, "70b51c460b4605461146", "plane", "str r2,[sp]; mov r2,lr;"),
+    (0x10124458, "2de9fc5f4ff0000b", "still_entry", "str lr,[sp];"),
+    (0x10124C5A, "2de9f04100250f461c210446", "secondary", "str lr,[sp];"),
+    (0x10124A3E, "514695f87001bef009fa", "still", "mov r0,r4; ldr r1,[sp,#28]; mov r2,r10;"),
 )
 
 
@@ -25,8 +36,12 @@ def blank_log():
             bytes(CAPACITY * RECORD_BYTES) + struct.pack("<2I", FOOTER, ~FOOTER & 0xffffffff))
 
 
-def compile_recorder(plan, clang, lld):
-    names = ("submit", "complete", "saved", "export")
+def compile_recorder(plan, clang, lld, sites):
+    names = (*(name for _, _, name, _ in sites), "export")
+    area_flags = []
+    if getattr(plan, "xpan_observe", False):
+        area_flags = [f"-DTRACE_AREA={plan.xpan_area:#x}", f"-DTRACE_ENABLE={plan.wifi_5ghz+12:#x}"]
+    directory_size = 4 * (len(names) + 1)
     start = plan.address
     source = Path(__file__).parents[1] / "jpeg_trace.c"
     with tempfile.TemporaryDirectory(prefix="z7-jpeg-trace-") as temporary:
@@ -44,12 +59,12 @@ SECTIONS {{
 """, encoding="ascii")
         subprocess.run([clang, "--target=arm-none-eabi", "-mcpu=cortex-a15", "-mthumb",
                         "-mfloat-abi=soft", "-Os", "-ffreestanding", "-fno-builtin",
-                        "-Wall", "-Wextra", "-Werror", "-c", source, "-o", obj], check=True)
+                        "-Wall", "-Wextra", "-Werror", *area_flags, "-c", source, "-o", obj], check=True)
         subprocess.run([lld, "-T", layout, "--oformat=binary", obj, "-o", binary], check=True)
         blob = binary.read_bytes()
-    *addresses, state_end = struct.unpack_from("<5I", blob)
+    *addresses, state_end = struct.unpack_from(f"<{len(names) + 1}I", blob)
     code_end = start + len(blob)
-    if not all(start + 20 <= address < code_end and address % 2 == 0 for address in addresses):
+    if not all(start + directory_size <= address < code_end and address % 2 == 0 for address in addresses):
         raise ValueError("Invalid JPEG recorder entry")
     if not code_end + CAPACITY * RECORD_BYTES <= state_end <= code_end + CAPACITY * RECORD_BYTES + 64:
         raise ValueError("Unexpected JPEG recorder state size")
@@ -62,10 +77,12 @@ SECTIONS {{
 def install(plan, hooks, clang, lld):
     from ..card_plan import Hook, relocate
 
-    functions = compile_recorder(plan, clang, lld)
+    sites = SITES + AREA_SITES if getattr(plan, "xpan_observe", False) else SITES
+    functions = compile_recorder(plan, clang, lld, sites)
 
     def wrapper(function, arguments, continuation):
         # Align for C and preserve registers and flags seen by original code.
+        # r5 carries APSR here. The frame and still probes read the saved r5 at sp+28.
         return plan.alloc(assemble(
             "push.w {r0-r5,r12,lr}; sub sp,#8; mrs r5,apsr;"
             f"{arguments} {invoke(function)} "
@@ -83,7 +100,7 @@ def install(plan, hooks, clang, lld):
         hooks = [replace(hook, target=export_entry) if hook == grid_hook else hook for hook in hooks]
         export_callback = grid_hook.site
         export_page = "d9"
-    for site, prefix, name, arguments in SITES:
+    for site, prefix, name, arguments in sites:
         expected = bytes.fromhex(prefix)
         if plan.image.read(site, len(expected)) != expected:
             raise ValueError(f"Unexpected JPEG trace instruction window at {site:#x}")
@@ -92,7 +109,7 @@ def install(plan, hooks, clang, lld):
     plan.features["jpeg_trace"] = {
         "file": FILE_NAME, "capacity": CAPACITY, "record_bytes": RECORD_BYTES,
         "export_page": export_page, "export_callback": hex(export_callback),
-        "sites": {name: hex(site) for site, _, name, _ in SITES},
+        "sites": {name: hex(site) for site, _, name, _ in sites},
         "recorder_functions": {name: hex(address) for name, address in functions.items()},
     }
     return sorted(hooks, key=lambda hook: hook.site)

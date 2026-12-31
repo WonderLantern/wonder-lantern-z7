@@ -179,6 +179,20 @@ def _focal_mask():
     """
 
 
+def _resident_disp(plan, site, code, stock):
+    """Keep pre-activation DISP compatibility only when the loader is enabled."""
+    if plan.af_module:
+        from .firmware_menu_z7 import MASTER_PREF, MASTER_ON
+        code = f"""
+            push {{r0,r1}}; {constant('r0', MASTER_PREF)} ldrh r0,[r0];
+            movw r1,#{MASTER_ON}; cmp r0,r1; pop {{r0,r1}}; beq enabled;
+            {stock}
+            enabled: {code}
+        """
+    resident = plan.resident
+    plan.resident_fallbacks[site] = resident.alloc(assemble(code, resident.address, 384))
+
+
 def _photo_disp(plan, *, card_module=False):
     from ..card_plan import PHOTO_DISP_SELECTED
 
@@ -238,9 +252,19 @@ def _photo_disp(plan, *, card_module=False):
 
     # The selector and getter must agree even when none of the card code is loaded.
     if card_module:
-        resident = plan.resident
-        for site, code in ((selector_site, selector), (getter_site, getter(clamp_saved_page))):
-            plan.resident_fallbacks[site] = resident.alloc(assemble(code, resident.address, 256))
+        _resident_disp(plan, selector_site, selector, f"""
+            {invoke(0x103FEF80)} cmp r0,#1; beq selected; movw r4,#0x2f16;
+            selected: {tail(0x103673C6)}
+        """)
+        # A previous session can leave the card-only page in the journal.
+        # Never pass index 5 to the stock monitor's five-entry DISP table.
+        _resident_disp(plan, getter_site, getter(clamp_saved_page), f"""
+            movw r1,#0x2f15; cmp r0,r1; bne native;
+            {constant('r1', PHOTO_DISP_PAGE)} ldr r1,[r1]; cmp r1,#5; bne native;
+            movs r0,#3; bx lr;
+            native:
+            {constant('r1', 0x101D5658)} movw r2,#0x1e0; {tail(0x1016FEF2)}
+        """)
 
 
 def _horizon_page(plan, focal_length=False, *, defer_focal=False, cached=False):
@@ -253,6 +277,7 @@ def _horizon_page(plan, focal_length=False, *, defer_focal=False, cached=False):
     if cached:
         # The one page with two output representations can be stale until the
         # native GUI reloads on switch. Step from the page that output supports.
+        original = prologue + stock_step + continuation
         prologue += f"""
         cmp r0,#4; beq maybe_info; cbnz r0,page_ready;
         maybe_info:
@@ -263,10 +288,7 @@ def _horizon_page(plan, focal_length=False, *, defer_focal=False, cached=False):
         just_info: movs r0,#4;
         page_ready:
         """
-        resident = plan.resident
-        plan.resident_fallbacks[address] = resident.alloc(
-            assemble(prologue + stock_step + continuation, resident.address, 256)
-        )
+        _resident_disp(plan, address, prologue + stock_step + continuation, original)
         # Widget registration can still describe the old screen while a DISP key arrives.
         # Use the same physical output that selects the DISP property and skips page 4.
         insert = f"""
@@ -356,6 +378,14 @@ def _horizon_page(plan, focal_length=False, *, defer_focal=False, cached=False):
 
 
 def _horizon(plan, entries, focal_length=False, *, defer_focal=False, cached=False):
+    handoff = ""
+    if cached:
+        # Let Type A erase a pre-activation frame without re-entering our hook.
+        site, window, _ = HORIZON_SITES[1]
+        ops = _instructions(plan, site, bytes.fromhex(window))
+        native = _replay(plan, ops) + tail(site + len(bytes.fromhex(window)))
+        stub = plan.alloc(assemble(native, plan.address, 64))
+        handoff = constant("r1", stub | 1)
     for (address, window, name), entry in zip(HORIZON_SITES, entries, strict=True):
         expected = bytes.fromhex(window)
         ops = _instructions(plan, address, expected)
@@ -366,7 +396,7 @@ def _horizon(plan, entries, focal_length=False, *, defer_focal=False, cached=Fal
         else:
             stock = _replay(plan, ops)
         _install(plan, address, expected, name + " Type A LCD", f"""
-            push.w {{r0-r5,r12,lr}}; {invoke(entry)} cbz r0,original;
+            push.w {{r0-r5,r12,lr}}; {handoff} {invoke(entry)} cbz r0,original;
             add sp,#4; pop.w {{r1-r5,r12,pc}};
             original: pop.w {{r0-r5,r12,lr}}; {stock}
             {tail(address + len(expected))}

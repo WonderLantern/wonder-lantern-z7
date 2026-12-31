@@ -24,6 +24,7 @@ SLOTS = 64
 CODE_OFFSET = HEADER + 4 * SLOTS
 ABI = 5
 DIGEST_SIZE = 32
+CONTRACT_MAGIC = b"WLZ7"
 SETTINGS_NAME = "Z7MENU.DAT"
 TEXT_SETTINGS_NAME = "Z7CONFIG.DAT"
 TEXT_SETTINGS_TEMPLATE = b"""# WonderLantern Z7 configuration. See docs/Z7CONFIG.md.
@@ -48,7 +49,6 @@ f2_optimization=1
 wifi_5ghz=0
 red_night=0
 starlight_view=0
-xpan=0
 """
 SETTINGS_MAGIC = 0x3143375A
 MAX_FILE = HEADER + 32768 + DIGEST_SIZE
@@ -119,21 +119,27 @@ def default_settings_file():
 
 def compile_settings(plan, clang, lld):
     """Link the card's native file calls and keep their entry addresses in its own payload."""
+    from .card_loader import FULL_PRESS, RELEASE_REQUESTS
     start = plan.address
     entries = getattr(plan, "photo_af_entries", None)
     symbols = (f"af_pack = {entries['z7_card_pack_preferences'] | 1:#x}; "
-               f"af_restore = {entries['z7_card_restore_preferences'] | 1:#x};" if entries else "")
-    linked = {**getattr(plan, "xpan_entries", {}), **getattr(plan, "night_entries", {}),
+               f"af_restore = {entries['z7_card_restore_preferences'] | 1:#x}; "
+               f"config_buffer = {plan.config_buffer:#x};" if entries else "")
+    linked = {**getattr(plan, "crop_entries", {}), **getattr(plan, "xpan_entries", {}), **getattr(plan, "hpp_entries", {}), **getattr(plan, "night_entries", {}),
               **getattr(plan, "hold_entries", {}), **getattr(plan, "og_entries", {})}
     if entries:
         linked["config_retry"] = plan.config_retry
     hold_flags = []
     if hasattr(plan, "hold_state"):
         from .card_loader import ACTIVE_IMAGE
-        from .card_relocation import AF_IMAGE_CAPACITY
         hold_flags = [f"-DZ7_HOLD_STATE={plan.hold_state:#x}", f"-DZ7_ACTIVE_IMAGE={ACTIVE_IMAGE:#x}",
-                      f"-DZ7_FRAME_OFFSET={AF_IMAGE_CAPACITY}", f"-DZ7_FRAME_BYTES={plan.hold_bytes}",
+                      f"-DZ7_FRAME_OFFSET={plan.features['frame_hold']['frame_offset']}", f"-DZ7_FRAME_BYTES={plan.hold_bytes}",
                       f"-DZ7_HOLD_EVF={int(plan.hold_evf)}"]
+    if hasattr(plan, "xpan_area"):
+        from .card_loader import ACTIVE_IMAGE
+        from .card_relocation import AF_STATE_BYTES
+        hold_flags = [f"-DZ7_ACTIVE_IMAGE={ACTIVE_IMAGE:#x}",
+                      f"-DZ7_FRAME_OFFSET={plan.af_display_state + AF_STATE_BYTES}"]
     extra = " ".join(f"LONG({name} & ~1);" for name in linked)
     with tempfile.TemporaryDirectory(prefix="z7-config-") as temp:
         work = Path(temp)
@@ -155,10 +161,16 @@ SECTIONS {{
                         "-Wall", "-Wextra", "-Werror", f"-DZ7_SETTINGS={plan.module_base + HEADER + 4 * plan.slots:#x}",
                         *(["-DZ7_FIRMWARE_MENU"] if getattr(plan, "firmware_menu", False) else []),
                         *(["-DZ7_CARD_AF_SETTINGS",
+                           f"-DZ7_FULL_PRESS={FULL_PRESS:#x}",
+                           f"-DZ7_RELEASE_REQUESTS={RELEASE_REQUESTS:#x}",
                            f"-DZ7_WIFI_5GHZ_SLOT={wifi_5ghz_z7.SETTINGS_SLOT}",
                            f"-DZ7_NIGHT_RAM={plan.night_ram:#x}",
                            f"-DZ7_GAMMA_ORIGINAL={plan.gamma_original:#x}"] if entries else []),
                         *([f"-DZ7_OG_SHADOW={plan.og_shadow:#x}"] if hasattr(plan, "og_shadow") else []),
+                        *([f"-DZ7_HPP={plan.hpp_state:#x}", f"-DHPP_ICON={plan.hpp_icon}"]
+                          if hasattr(plan, "hpp_state") else []),
+                        *([f"-DZ7_XPAN_AREA={plan.xpan_area:#x}", f"-DZ7_AREA_META={plan.area_meta:#x}"] if hasattr(plan, "xpan_area") else []),
+                        *(["-DZ7_XPAN_OBSERVE"] if getattr(plan, "xpan_observe", False) else []),
                         *hold_flags, "-c", Path(__file__).with_name("card_settings.c"),
                         "-o", obj], check=True)
         subprocess.run([lld, "-T", layout, "--oformat=binary", obj, "-o", image], check=True)
@@ -230,6 +242,8 @@ def layout(plan, extra_hooks=()):
         expected_group_edits = ()
     if plan.af_module:
         ram_edits += tuple(plan.f2_ram_edits)
+        if hasattr(plan, "xpan_area"):
+            ram_edits += (0xA1833E34,)
         callbacks += (0x1066BF90,)
     state_size = None
     for edit in plan.edits:
@@ -283,7 +297,7 @@ def initializer(plan, ram, state_size, load_settings):
             new, = struct.unpack_from("<I", after, offset)
             checks.append(f"{constant('r1', address + offset)} ldr r2,[r1]; "
                           f"{constant('r3', old)} cmp r2,r3; bne reject;")
-            if address not in getattr(plan, "f2_ram_edits", ()):
+            if address != 0xA1833E34 and address not in getattr(plan, "f2_ram_edits", ()):
                 writes.append(f"{constant('r1', address + offset)} "
                               f"{constant('r2', new)} str r2,[r1];")
     # Start at the unfilled word immediately before the old state anchor.
@@ -297,7 +311,8 @@ def initializer(plan, ram, state_size, load_settings):
     ]), plan.address, 2048))
 
 
-def loader_contract(hooks, ram, state_size, *, abi=ABI, module_base=MODULE, slots=SLOTS, frame_bytes=0):
+def loader_contract(hooks, ram, state_size, *, abi=ABI, module_base=MODULE, slots=SLOTS, frame_bytes=0,
+                    staging_file_limit=None):
     if not 0 < len(hooks) <= slots:
         raise ValueError("Unexpected number of card dispatch slots")
     fields = [
@@ -311,7 +326,13 @@ def loader_contract(hooks, ram, state_size, *, abi=ABI, module_base=MODULE, slot
     if frame_bytes:
         # Reject a module expecting a larger snapshot than this loader reserves.
         fields.append(struct.pack("<4sI", b"HOLD", frame_bytes))
-    return hashlib.sha256(b"".join(fields)).digest() + struct.pack("<I", len(hooks))
+    if staging_file_limit is not None:
+        fields.append(struct.pack("<4sII", b"LOAD", slots, staging_file_limit))
+    digest = hashlib.sha256(b"".join(fields)).digest()
+    # The packed compatibility ID has a fixed prefix. Keep the full digest
+    # for reporting and for checking that alternate links use the same contract.
+    contract = CONTRACT_MAGIC + digest[len(CONTRACT_MAGIC):] + struct.pack("<I", len(hooks))
+    return contract, digest
 
 
 def module_image(plan, hooks, ram, state_size, contract, clang, lld, *, abi=ABI):
