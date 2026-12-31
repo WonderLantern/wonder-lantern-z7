@@ -38,7 +38,7 @@ Press **DISP** to cycle through shooting displays, including the compact histogr
 Flashing experimental firmware can cause data loss or permanently prevent the camera from starting. An emergency recovery procedure has yet to be verified. A SAPP recovery tool is planned. [Risk notice](RISK_NOTICE.md)
 
 1. Confirm that the camera is an original Nikon Z7 running C 3.80 without the paid RAW video upgrade.
-2. Prepare the matching v2.2 `EG161080.BIN` and `Z7APP.BIN`. For first use, also prepare the supplied `Z7CONFIG.DAT`.
+2. Prepare the matching v2.2 `EG161080.BIN` and `Z7APP.BIN`. For first use, also prepare the supplied `Z7CONFIG.DAT`. On Windows x64, run `Z7_FirmwarePatch_V2.2.exe`, select the original `Z_7_0380.bin` and an empty folder, then review the risk notice and confirm. The tool generates only `EG161080.BIN`. Use the card module and initial settings file from the matching v2.2 build.
 3. Back up camera settings and card contents. Copy the three files to the root of a compatible card formatted in the camera. You can keep your existing `Z7CONFIG.DAT` when updating. Check the firmware and module hashes against the table below and safely eject the card.
 4. Insert the card while the camera is off and turn it on with a fully charged battery. **Use a Nikon lens or leave the mount empty. Remove any third-party lens or adapter before updating.** Open **Setup Menu → Firmware version → Update**. The target version stays at 3.80. Stop if **Update** is absent, the camera reports incompatibility, or the target version differs.
 5. Once the update begins, maintain power and leave the card in place until the camera reports completion. Follow the on-screen instructions to turn it off, remove the card, and restart. [Nikon's stock update instructions](https://downloadcenter.nikonimglib.com/en/download/fw/558.html)
@@ -79,17 +79,38 @@ PYTHONPATH=wonder-lantern-z7/src bash scripts/with_nikon_env.sh python -m z7_ext
 
 The output directory contains the matching `EG161080.BIN` and `Z7APP.BIN`, the initial `Z7CONFIG.DAT`, `loader.main.bin` for QEMU, license files, and `build.json`. Verify the camera firmware against `sha256` and the card module against `card_sha256` in the manifest. The `contract_id` starts with `574c5a37` (ASCII `WLZ7`). [ABI 8 build and validation](docs/SIDELOADING.md#v22-abi-8-配对)
 
-### Package the legacy v2.1.7-alpha portable Windows tool
+### Native Windows x64 build
 
-The current packager uses the archived v2.1.7-alpha (ABI 7) build. On Windows x64, place those files in `.private/build/v2.1.7-alpha`. From the repository root, run the following in PowerShell with Python 3.12 and Tk. The packager verifies the build manifest and loader hash, then embeds the patch and verification data.
+Open PowerShell in the parent workspace root with the local inputs listed above. The build also needs `repos/z72-qemu-main/analyze/`, `repos/z7ii-extensions/extensions/plugins/custom_wide_af/icons.h`, and three files in the repository's `src/z7_extensions/features/firmware_menu_badges/` directory. These are `a4-eye-plus.png`, `a4-bird.png`, and `f2-candidates.png`.
+
+The verified Windows build used Git, LLVM 23.1.5 (Clang and LLD), Anaconda Python 3.11.5 and Pillow 10.0.1 with zlib 1.2.13. Check the compression library using the first command below. With zlib-ng, the icons have identical pixels, but the compressed sizes change the card module layout and SHA-256.
+
+```powershell
+python -c "from PIL import Image, features; print(Image.__version__, features.version('zlib'))"
+python -m pip install keystone-engine==0.9.2 capstone==5.0.7 unicorn==2.1.4 numpy==2.4.6
+$env:PYTHONPATH = 'wonder-lantern-z7/src'
+$llvm = 'C:\path\to\llvm-mingw\bin'
+python -X utf8 -m z7_extensions build `
+  --source Z_7_0380.bin --llvm-bin $llvm `
+  --photo-subject-af --release-version v2.2 --evf-frame-hold --burst-hpp --wifi-ap `
+  --output wonder-lantern-z7/.private/build/v2.2-windows
+$build = 'wonder-lantern-z7/.private/build/v2.2-windows'
+Get-FileHash "$build/EG161080.BIN", "$build/Z7APP.BIN", "$build/Z7CONFIG.DAT"
+```
+
+Set `$llvm` to the directory containing `clang.exe` and `ld.lld.exe`. Compare all three SHA-256 hashes with the table above before packaging.
+
+### Package the v2.2 portable Windows tool
+
+From the `wonder-lantern-z7/` repository root, use Python 3.12 x64 with Tk. The packager identifies v2.2 (ABI 8) from `build.json`, checks the loader's SHA-256 and CRC, and embeds the patch, version information and licenses in a single EXE. Running the EXE requires no Python installation.
 
 ```powershell
 python -m pip install 'PyInstaller==6.22.3'
 $env:PYTHONPATH = 'src'
-python tools/package_windows.py --source 'C:\path\to\Z_7_0380.bin' --build-dir .private/build/v2.1.7-alpha
+python tools/package_windows.py --source ../Z_7_0380.bin --build-dir .private/build/v2.2-windows
 ```
 
-The default output is `.private/dist/abi7/Z7_FirmwarePatch_V2.1.7-alpha.exe`. Use `--output` to select a new directory. For a custom build, pass the loader hash from `build.json` with `--expected-sha256`.
+The default output is `.private/dist/abi8/Z7_FirmwarePatch_V2.2.exe`. Use `--output` to select a new directory for another run. For a custom build, pass the loader hash from `build.json` with `--expected-sha256`. For the archived v2.1.7-alpha (ABI 7) build, set `--build-dir` to `.private/build/v2.1.7-alpha`. Its default output directory is `.private/dist/abi7/`.
 
 ## Card and activation
 

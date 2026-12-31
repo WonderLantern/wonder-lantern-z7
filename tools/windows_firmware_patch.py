@@ -1,4 +1,4 @@
-"""Standalone Windows front end for the Z7 v2.1.7-alpha (ABI 7) loader."""
+"""Standalone Windows front end for the packaged Z7 loader."""
 
 import binascii
 import hashlib
@@ -15,8 +15,6 @@ from z7_extensions.container import Z7_CONTAINER_SIZE
 from windows_loader_delta import apply_delta
 
 
-VERSION = "v2.1.7-alpha"
-TITLE = f"Nikon Z7 C3.80 侧载加载器 {VERSION} (ABI 7)"
 NIKON_URL = "https://downloadcenter.nikonimglib.com/zh-cn/download/fw/558.html"
 PROJECT_URL = "https://github.com/WonderLantern/wonder-lantern-z7"
 WARNING = (
@@ -27,6 +25,10 @@ OUTPUT_NAME = "EG161080.BIN"
 ASSETS = Path(__file__).resolve().parent
 
 
+def load_delta():
+    return json.loads((ASSETS / "loader-delta.json").read_bytes())
+
+
 def generate_firmware(source, folder):
     destination = folder / OUTPUT_NAME
     if destination.exists():
@@ -34,7 +36,7 @@ def generate_firmware(source, folder):
 
     with source.open("rb") as file:
         container = file.read(Z7_CONTAINER_SIZE + 1)
-    expected, eg = apply_delta(container, json.loads((ASSETS / "loader-delta.json").read_bytes()))
+    expected, eg = apply_delta(container, load_delta())
     with TemporaryDirectory(prefix=".z7-loader-", dir=folder) as temporary:
         candidate = Path(temporary) / OUTPUT_NAME
         candidate.write_bytes(eg)
@@ -50,7 +52,10 @@ def generate_firmware(source, folder):
 class FirmwareApp:
     def __init__(self, root):
         self.root = root
-        root.title(TITLE)
+        delta = load_delta()
+        version = delta["release_version"]
+        title = f"Nikon Z7 C3.80 侧载加载器 {version} (ABI {delta['abi']})"
+        root.title(title)
         root.configure(background="#f5f6f8")
         root.resizable(True, False)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -84,7 +89,7 @@ class FirmwareApp:
         panel.grid(sticky="nsew")
         root.columnconfigure(0, weight=1)
         panel.columnconfigure(0, weight=1)
-        ttk.Label(panel, text=TITLE, font=heading).grid(row=0, column=0, sticky="w", pady=(0, 23))
+        ttk.Label(panel, text=title, font=heading).grid(row=0, column=0, sticky="w", pady=(0, 23))
         source_label = ttk.Frame(panel)
         source_label.grid(row=1, column=0, sticky="w")
         ttk.Label(source_label, text="原厂固件", font=label).pack(side="left", padx=(0, 9))
@@ -95,7 +100,7 @@ class FirmwareApp:
         self.add_path(panel, 4, self.folder, "选择位置", self.pick_folder)
         action = ttk.Frame(panel)
         action.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 15))
-        self.generate = ttk.Button(action, text=f"生成{VERSION}固件", style="Primary.TButton",
+        self.generate = ttk.Button(action, text=f"生成{version}固件", style="Primary.TButton",
                                    command=self.confirm)
         self.generate.pack(side="left")
         ttk.Label(action, textvariable=self.status).pack(side="left", padx=12)

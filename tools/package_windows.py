@@ -1,4 +1,4 @@
-"""Package the v2.1.7-alpha (ABI 7) loader generator as a Windows x64 executable."""
+"""Package a supported Z7 loader generator as a Windows x64 executable."""
 
 import argparse
 from importlib.metadata import distribution
@@ -16,34 +16,38 @@ from z7_extensions.container import extract_eg
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "Z7_FirmwarePatch_V2.1.7-alpha"
-LOADER_SHA256 = "4b7161157af3b61d686cfcfc83556fb7764da149febec13bcb7aa3b65f026052"
+RELEASES = {
+    ("v2.2", 8): "90220e9faf1b36a6fb09600ec4cbdac68fd765e7572526ed1a7edb7dfdf7c16c",
+    ("v2.1.7-alpha", 7): "4b7161157af3b61d686cfcfc83556fb7764da149febec13bcb7aa3b65f026052",
+}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--build-dir", type=Path, required=True,
-                        help="Directory containing the ABI 7 build.json and EG161080.BIN")
-    parser.add_argument("--expected-sha256", default=LOADER_SHA256,
+                        help="Directory containing build.json and EG161080.BIN")
+    parser.add_argument("--expected-sha256",
                         help="Expected loader fingerprint for this build")
-    parser.add_argument("--output", type=Path, default=ROOT / ".private/dist/abi7")
+    parser.add_argument("--output", type=Path, help="New directory (default: .private/dist/abiN)")
     args = parser.parse_args()
     if sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"} or sys.maxsize <= 2**32:
         parser.error("Packaging requires x64 Python on Windows")
-    output = args.output.resolve()
-    if output.exists():
-        parser.error("--output must be a new directory")
     try:
-        source = args.source.read_bytes()
         manifest = json.loads((args.build_dir / "build.json").read_bytes())
-        if manifest.get("abi") != 7 or manifest.get("release_version") != "v2.1.7-alpha":
-            raise ValueError("Expected a v2.1.7-alpha ABI 7 build.")
-        expected = args.expected_sha256.lower()
+        version, abi = manifest.get("release_version"), manifest.get("abi")
+        if (version, abi) not in RELEASES:
+            raise ValueError("Expected a v2.2 ABI 8 or v2.1.7-alpha ABI 7 build.")
+        output = (args.output or ROOT / f".private/dist/abi{abi}").resolve()
+        if output.exists():
+            parser.error("--output must be a new directory")
+        executable_name = f"Z7_FirmwarePatch_V{version[1:]}"
+        expected = (args.expected_sha256 or RELEASES[version, abi]).lower()
         if manifest.get("sha256") != expected:
             raise ValueError("The build manifest does not match the expected loader SHA-256.")
         loader = (args.build_dir / "EG161080.BIN").read_bytes()
-        delta = make_delta(extract_eg(source), loader, expected)
+        delta = make_delta(extract_eg(args.source.read_bytes()), loader, expected)
+        delta.update(release_version=version, abi=abi)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 
@@ -74,13 +78,13 @@ def main():
         subprocess.run([sys.executable, "-c", "import tkinter; tkinter.Tcl()"], env=env, check=True)
         subprocess.run([
             sys.executable, "-m", "PyInstaller", "--onefile", "--windowed", "--noupx",
-            "--name", NAME, "--distpath", str(output), "--workpath", str(work / "build"),
+            "--name", executable_name, "--distpath", str(output), "--workpath", str(work / "build"),
             "--specpath", str(work), "--paths", str(ROOT / "src"),
             "--add-data", f"{asset}:.", "--add-data", f"{licenses}:licenses",
             "--add-data", f"{ROOT / 'src/z7_extensions/platform/z7_380_zero_samples.json'}:z7_extensions/platform",
             str(ROOT / "tools/windows_firmware_patch.py"),
         ], cwd=ROOT, env=env, check=True)
-    print(output / f"{NAME}.exe")
+    print(output / f"{executable_name}.exe")
 
 
 if __name__ == "__main__":

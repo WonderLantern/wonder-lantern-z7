@@ -38,7 +38,7 @@
 刷写实验性固件可能导致数据丢失或相机永久无法启动。目前尚无经过验证的应急恢复方案，后续会开发 SAPP 救砖程序。 [风险说明](RISK_NOTICE.md)
 
 1. 确认机身为初代尼康 Z7，当前固件为 C 3.80，且未安装付费 RAW 视频升级。
-2. 准备 v2.2 配套的 `EG161080.BIN` 和 `Z7APP.BIN`，初次使用时一并准备 `Z7CONFIG.DAT`。
+2. 准备 v2.2 配套的 `EG161080.BIN` 和 `Z7APP.BIN`，初次使用时一并准备 `Z7CONFIG.DAT`。Windows x64 用户可直接运行 `Z7_FirmwarePatch_V2.2.exe`，选择原厂 `Z_7_0380.bin` 和一个空文件夹，阅读风险提示后确认生成。工具只生成 `EG161080.BIN`，卡模块和初始配置请取自配套的 v2.2 构建。
 3. 备份相机设定和卡内数据。将三个文件复制到相机格式化过的兼容存储卡根目录。升级时可保留已有的 `Z7CONFIG.DAT`。按下表核对卡上的机身固件和卡模块的 SHA-256，安全弹出存储卡。
 4. 在相机关机时插卡，使用充满电的电池开机，并且**确保相机安装着尼康原厂镜头或未安装镜头，严禁安装着副厂镜头或转接环进行升级**。进入「设定菜单 → 固件版本 → 更新」。新版本号仍为 3.80。若没有「更新」项、相机提示不兼容，或确认画面显示的目标版本并非 3.80，请停止更新。
 5. 确认开始更新后，保持供电并保留存储卡在机内，直至相机明确提示完成。按屏幕指示关机、取卡并重启。 [尼康原厂固件更新参考](https://downloadcenter.nikonimglib.com/zh-cn/download/fw/558.html)
@@ -79,17 +79,38 @@ PYTHONPATH=wonder-lantern-z7/src bash scripts/with_nikon_env.sh python -m z7_ext
 
 输出目录包含配套的 `EG161080.BIN`、`Z7APP.BIN`、初始配置 `Z7CONFIG.DAT`、QEMU 用的 `loader.main.bin`、许可文件和 `build.json`。清单中的 `sha256` 和 `card_sha256` 分别对应机身固件和卡模块，`contract_id` 以 `574c5a37`（ASCII `WLZ7`）开头。 [ABI 8 构建与验证](docs/SIDELOADING.md#v22-abi-8-配对)
 
-### 打包旧版 v2.1.7-alpha Windows 免安装工具
+### Windows x64 原生构建
 
-现有打包器使用归档的 v2.1.7-alpha（ABI 7）构建。将归档产物复制到 `.private/build/v2.1.7-alpha`。使用带 Tk 的 Python 3.12，在仓库根目录运行以下 PowerShell 命令。打包器核对构建清单和加载器校验值，再将补丁和校验信息写入 EXE。
+在上层工作区根目录打开 PowerShell，准备上述本地文件和源码。另需 `repos/z72-qemu-main/analyze/`、`repos/z7ii-extensions/extensions/plugins/custom_wide_af/icons.h`，以及仓库内 `src/z7_extensions/features/firmware_menu_badges/` 下的 `a4-eye-plus.png`、`a4-bird.png` 和 `f2-candidates.png`。
+
+本次构建使用 Git、LLVM 23.1.5（Clang 和 LLD）和 Anaconda 的 Python 3.11.5、Pillow 10.0.1（zlib 1.2.13）。用下面的命令检查 Pillow 的压缩库。使用 zlib-ng 时，生成的图标像素相同，但压缩长度会改变卡模块的布局和 SHA-256。
+
+```powershell
+python -c "from PIL import Image, features; print(Image.__version__, features.version('zlib'))"
+python -m pip install keystone-engine==0.9.2 capstone==5.0.7 unicorn==2.1.4 numpy==2.4.6
+$env:PYTHONPATH = 'wonder-lantern-z7/src'
+$llvm = 'C:\path\to\llvm-mingw\bin'
+python -X utf8 -m z7_extensions build `
+  --source Z_7_0380.bin --llvm-bin $llvm `
+  --photo-subject-af --release-version v2.2 --evf-frame-hold --burst-hpp --wifi-ap `
+  --output wonder-lantern-z7/.private/build/v2.2-windows
+$build = 'wonder-lantern-z7/.private/build/v2.2-windows'
+Get-FileHash "$build/EG161080.BIN", "$build/Z7APP.BIN", "$build/Z7CONFIG.DAT"
+```
+
+将 `$llvm` 改为包含 `clang.exe` 和 `ld.lld.exe` 的目录。打包前按上表核对三个文件的 SHA-256。
+
+### 打包 v2.2 Windows 免安装工具
+
+在 `wonder-lantern-z7/` 仓库根目录使用带 Tk 的 Python 3.12 x64。打包器根据 `build.json` 识别 v2.2（ABI 8），核对加载器的 SHA-256 和 CRC，再将补丁、版本信息和许可文件写入单个 EXE。运行 EXE 无需安装 Python。
 
 ```powershell
 python -m pip install 'PyInstaller==6.22.3'
 $env:PYTHONPATH = 'src'
-python tools/package_windows.py --source 'C:\path\to\Z_7_0380.bin' --build-dir .private/build/v2.1.7-alpha
+python tools/package_windows.py --source ../Z_7_0380.bin --build-dir .private/build/v2.2-windows
 ```
 
-默认输出为 `.private/dist/abi7/Z7_FirmwarePatch_V2.1.7-alpha.exe`。可用 `--output` 指定新目录。自定义构建可用 `--expected-sha256` 传入 `build.json` 中的加载器校验值。
+默认输出为 `.private/dist/abi8/Z7_FirmwarePatch_V2.2.exe`。再次打包时用 `--output` 指定新目录。自定义构建可用 `--expected-sha256` 传入 `build.json` 中的加载器校验值。打包归档的 v2.1.7-alpha（ABI 7）时，将 `--build-dir` 改为 `.private/build/v2.1.7-alpha`，默认输出到 `.private/dist/abi7/`。
 
 ## 存储卡与模块加载
 
